@@ -67,6 +67,9 @@ class WorkflowRuntime:
     last_audit_report: AuditReport | None = None
     last_audit_record: AuditRunRecord | None = None
     last_audit_apply: AuditApplyResult | None = None
+    stage_seconds: dict[str, float] = field(
+        default_factory=lambda: {"seed": 0.0, "trace": 0.0, "audit": 0.0}
+    )
     _seed_agent: SeedAgent | None = None
     _trace_agent: TraceAgent | None = None
     _auditor: DeterministicAuditor | None = None
@@ -319,6 +322,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             }
 
         batch_cands = [rt.seed_cand_by_id[eid] for eid in batch_ids if eid in rt.seed_cand_by_id]
+        t_seed = time.monotonic()
         before_calls = seed_sum.model_calls
         before_pt = seed_sum.prompt_tokens
         before_ct = seed_sum.completion_tokens
@@ -331,6 +335,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             scenario_deadline=rt.scenario_deadline,
             scenario_cost_cap=rt.scenario_cost_cap,
         )
+        rt.stage_seconds["seed"] = round(rt.stage_seconds.get("seed", 0.0) + (time.monotonic() - t_seed), 4)
         used_calls = seed_sum.model_calls - before_calls
         remaining = max(0, int(state.get("remaining_calls", 0)) - used_calls)
         seed_sum.batches_processed += 1
@@ -481,7 +486,9 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             rt.last_retrieval = None
             return {"phase": "retrieve_context", "current_candidate_ids": [], "current_query_id": None}
 
+        t_ret = time.monotonic()
         retrieval = rt.get_trace_agent().retrieve_for_task(task)
+        rt.stage_seconds["trace"] = round(rt.stage_seconds.get("trace", 0.0) + (time.monotonic() - t_ret), 4)
         rt.last_retrieval = retrieval
         prompt_lim = max(1, min(rt.config.trace.prompt_candidate_limit, len(retrieval.items)))
         cand_ids = [c.edge_id for c in retrieval.items[:prompt_lim]]
@@ -537,6 +544,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             | {anchor_eid}
         )
 
+        t_tr = time.monotonic()
         before_calls = trace_sum.model_calls
         parsed, ok, err = rt.get_trace_agent()._call_trace_model_with_repair(
             task=task,
@@ -549,6 +557,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             scenario_deadline=rt.scenario_deadline,
             scenario_cost_cap=rt.scenario_cost_cap,
         )
+        rt.stage_seconds["trace"] = round(rt.stage_seconds.get("trace", 0.0) + (time.monotonic() - t_tr), 4)
         used_calls = trace_sum.model_calls - before_calls
         remaining = max(0, int(state.get("remaining_calls", 0)) - used_calls)
 
@@ -708,6 +717,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
 
     def audit_tools(state: RunState) -> dict[str, Any]:
         """阶段 4.1：确定性审计并持久化发现，供后续独立 Audit Agent 与导出白名单使用。"""
+        t_aud = time.monotonic()
         next_round = int(state.get("audit_round") or 0) + 1
         report = rt.get_auditor().audit(
             audit_round=next_round,
@@ -717,6 +727,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         rt.last_audit_report = report
         report_path = rt.run_store.db_path.parent / "audit_tools.json"
         write_audit_report_atomic(report_path, report)
+        rt.stage_seconds["audit"] = round(rt.stage_seconds.get("audit", 0.0) + (time.monotonic() - t_aud), 4)
         summary = report.to_summary()
         summary["report_path"] = str(report_path)
         return {
@@ -727,6 +738,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
 
     def audit_agent(state: RunState) -> dict[str, Any]:
         """阶段 4.2：独立 Audit Agent 核验与受控应用（独立上下文，不继承 Trace 自由文本）。"""
+        t_aud = time.monotonic()
         next_round = int(state.get("audit_round") or 0) + 1
         det_report = rt.last_audit_report
         if det_report is None or det_report.audit_round != next_round:
@@ -751,6 +763,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             scenario_cost_cap=rt.scenario_cost_cap,
             output_path=audit_json_path,
         )
+        rt.stage_seconds["audit"] = round(rt.stage_seconds.get("audit", 0.0) + (time.monotonic() - t_aud), 4)
         rt.last_audit_record = record
         rt.last_audit_apply = apply_res
 
@@ -940,6 +953,11 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             "audit_status": str(state.get("audit_status") or report.status),
             "audit_findings": sum(report.finding_counts.values()),
             "invalid_evidence_blocked": len(report.blocked_physical_ids),
+            "stage_seconds": {
+                "seed": round(rt.stage_seconds.get("seed", 0.0), 4),
+                "trace": round(rt.stage_seconds.get("trace", 0.0), 4),
+                "audit": round(rt.stage_seconds.get("audit", 0.0), 4),
+            },
         }
         rt.run_store.update_run_status(
             rt.run_id,

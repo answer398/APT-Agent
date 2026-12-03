@@ -138,12 +138,15 @@ class BudgetManager:
         per_cost = usable_cost / count
         per_wall = usable_wall / count
         with self._lock:
-            self._scenarios.setdefault(scenario, ScenarioLedger())
+            ledger = self._scenarios.setdefault(scenario, ScenarioLedger())
             self._scenario_call_caps[scenario] = self._budget.max_model_calls_per_scenario
+            already_spent = ledger.known_cost_cny + ledger.estimated_cost_cny
+        # 二轮配额是在一轮已消耗基础上追加的新增预算上限，避免 reserve 按累计费用误判超限。
+        effective_cost_cap = per_cost if pass_index == 1 else (already_spent + per_cost)
         return BudgetAllocation(
             scenario=scenario,
             pass_index=pass_index,
-            cost_limit_cny=per_cost,
+            cost_limit_cny=effective_cost_cap,
             wall_limit_seconds=per_wall,
             deadline_monotonic=now + per_wall,
             max_model_calls=self._budget.max_model_calls_per_scenario,

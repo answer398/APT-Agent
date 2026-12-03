@@ -119,7 +119,15 @@ def default_analyze_scenario(
         resume=False,
     )
     wf_elapsed = round(time.monotonic() - t_wf, 3)
-    stage_seconds["audit"] = wf_elapsed
+    wf_stage_secs = (final_state.get("stats") or {}).get("stage_seconds") or {}
+    if isinstance(wf_stage_secs, dict) and any(
+        float(wf_stage_secs.get(k, 0.0) or 0.0) > 0.0 for k in ("seed", "trace", "audit")
+    ):
+        stage_seconds["seed"] = round(float(wf_stage_secs.get("seed", 0.0) or 0.0), 3)
+        stage_seconds["trace"] = round(float(wf_stage_secs.get("trace", 0.0) or 0.0), 3)
+        stage_seconds["audit"] = round(float(wf_stage_secs.get("audit", 0.0) or 0.0), 3)
+    else:
+        stage_seconds["audit"] = wf_elapsed
 
     if work_pred_path.is_file():
         pred_doc = json.loads(work_pred_path.read_text(encoding="utf-8"))
@@ -192,6 +200,9 @@ def run_scenarios(
     valid_id_cache: dict[str, set[str]] = {}
     results: dict[str, ScenarioResult] = {}
     cumulative_elapsed: dict[str, float] = {ctx.name: 0.0 for ctx in contexts}
+    cumulative_stages: dict[str, dict[str, float]] = {
+        ctx.name: {"ingest": 0.0, "seed": 0.0, "trace": 0.0, "audit": 0.0} for ctx in contexts
+    }
     failures = 0
 
     # 1. 预写所有场景合法空快照
@@ -235,10 +246,21 @@ def run_scenarios(
                 checked = validate_prediction_strict(res.prediction, valid_id_cache[ctx.name])
                 elapsed = time.monotonic() - t_start
                 cumulative_elapsed[ctx.name] += elapsed
+                for st_key in ("ingest", "seed", "trace", "audit"):
+                    cumulative_stages[ctx.name][st_key] = round(
+                        cumulative_stages[ctx.name][st_key] + float(res.stage_seconds.get(st_key, 0.0) or 0.0),
+                        4,
+                    )
 
-                # 二轮仅在校验通过时原子更新快照；首轮直接更新。
-                write_prediction_atomic(ctx.answer_path, checked)
-                valid_snapshots[ctx.name] = checked
+                # 二轮只增强已有快照：不以空预测覆盖首轮已产出的非空有效快照。
+                prev_snap = valid_snapshots[ctx.name]
+                prev_has_data = bool(prev_snap.physical_id_set or prev_snap.ta_physical_ids)
+                new_has_data = bool(checked.physical_id_set or checked.ta_physical_ids)
+                if pass_index == 1 or new_has_data or not prev_has_data:
+                    write_prediction_atomic(ctx.answer_path, checked)
+                    valid_snapshots[ctx.name] = checked
+                else:
+                    checked = prev_snap
 
                 ledger = ctx.budget.get_scenario_ledger(ctx.name)
                 final_res = ScenarioResult(
@@ -248,7 +270,7 @@ def run_scenarios(
                     status=res.status,
                     stop_reason=res.stop_reason,
                     elapsed_seconds=cumulative_elapsed[ctx.name],
-                    stage_seconds=res.stage_seconds,
+                    stage_seconds=dict(cumulative_stages[ctx.name]),
                     model_calls=ledger.model_calls,
                     input_tokens=(
                         ledger.input_tokens if ledger.usage_complete else (ledger.input_tokens or None)
@@ -282,6 +304,7 @@ def run_scenarios(
                     stop_reason=f"ERROR:{type(exc).__name__}",
                     elapsed_seconds=cumulative_elapsed[ctx.name],
                     prediction=valid_snapshots[ctx.name],
+                    stage_seconds=dict(cumulative_stages[ctx.name]),
                 )
                 results[ctx.name] = fallback_res
                 emit_metrics(fallback_res, stream=metrics_stream)

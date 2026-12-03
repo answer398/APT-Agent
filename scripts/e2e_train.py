@@ -151,6 +151,8 @@ def main():
     p.add_argument('--simulate-blind', action='store_true', help='scale 21-scene total resources by number of training scenes')
     p.add_argument('--budget-cny', type=float, help='local cap <=20; overrides simulation cost')
     p.add_argument('--deadline-seconds', type=int, help='local cap <=3600; overrides simulation deadline')
+    p.add_argument('--save-workdir', action='store_true',
+                   help='mount host work directory into /work for post-run stage diagnostics (never in answers/)')
     args = p.parse_args()
     root = args.project_root.resolve()
     names = list(dict.fromkeys(args.scenario or ['A1','A2','A3']))
@@ -184,6 +186,11 @@ def main():
                '-e','OPENAI_BASE_URL','-e','OPENAI_API_KEY','-e','OPENAI_MODEL',
                '-e','PROVENANCE_BUDGET_CNY','-e','PROVENANCE_DEADLINE_SECONDS',
                '--mount',f'type=bind,src={answers},dst=/output']
+    if args.save_workdir:
+        workdir = out/'work'
+        workdir.mkdir(parents=True, exist_ok=True)
+        command += ['-e','PROVENANCE_WORK_DIR=/work',
+                    '--mount',f'type=bind,src={workdir},dst=/work']
     for name in names:
         s = root/'data/train'/name
         for entry in ('data','Label_Index.json'):
