@@ -7,8 +7,10 @@ import json
 import time
 from typing import Any
 
+from submission_agent.provenance.config import TraceConfig
 from submission_agent.provenance.storage.repository import ProvenanceRepository
 from submission_agent.provenance.storage.run_store import RunStore
+from submission_agent.provenance.tracing.retrieval import CausalRetriever
 
 ALLOWED_SEED_TOOLS = frozenset(
     {
@@ -19,6 +21,18 @@ ALLOWED_SEED_TOOLS = frozenset(
         "get_neighbors",
         "get_flow_context",
         "expand_group",
+    }
+)
+
+ALLOWED_TRACE_TOOLS = frozenset(
+    ALLOWED_SEED_TOOLS
+    | {
+        "get_predecessors",
+        "get_successors",
+        "get_process_tree",
+        "get_file_history",
+        "get_session_activity",
+        "search_edges",
     }
 )
 
@@ -66,12 +80,15 @@ class ReadOnlyToolExecutor:
         run_id: str = "",
         stage: str = "seed",
         raw_max_bytes: int = 2048,
+        trace_config: TraceConfig | None = None,
+        feature_version: str = "v1",
     ) -> None:
         self._repo = repo
         self._run_store = run_store
         self._run_id = run_id
         self._stage = stage
         self._raw_max_bytes = raw_max_bytes
+        self._retriever = CausalRetriever(repo, config=trace_config, feature_version=feature_version)
         self._seq = 0
 
     def _make_query_id(self, tool_name: str, params: dict[str, Any]) -> str:
@@ -191,13 +208,145 @@ class ReadOnlyToolExecutor:
 
             elif tool_name == "get_flow_context":
                 fid = int(p["flow_id"])
-                lim = min(int(p.get("limit", 15)), 25)
-                res = self._repo.find_by_flow(fid, cursor=p.get("cursor"), limit=lim)
+                lim = min(int(p.get("limit", 25)), 50)
+                time_range = None
+                if "time_range" in p and isinstance(p["time_range"], (list, tuple)) and len(p["time_range"]) == 2:
+                    time_range = (p["time_range"][0], p["time_range"][1])
+                resp = self._retriever.get_flow_context(
+                    fid,
+                    direction=str(p.get("direction", "both")),  # type: ignore[arg-type]
+                    time_range=time_range,
+                    cursor=p.get("cursor"),
+                    limit=lim,
+                )
+                truncated = resp.truncated
+                warnings.extend(resp.warnings)
+                items = [it.model_dump(mode="json") for it in resp.items]
+                for it in resp.items:
+                    returned_edge_ids.add(it.edge_id)
+                result_payload = {
+                    "items": items,
+                    "next_cursor": resp.next_cursor,
+                    "total_before_limit": resp.total_before_limit,
+                    "metadata": resp.metadata,
+                }
+
+            elif tool_name in ("get_predecessors", "get_successors"):
+                aid = int(p["anchor_edge_id"])
+                lim = min(int(p.get("limit", 25)), 50)
+                time_range = None
+                if "time_range" in p and isinstance(p["time_range"], (list, tuple)) and len(p["time_range"]) == 2:
+                    time_range = (p["time_range"][0], p["time_range"][1])
+                fn = self._retriever.get_predecessors if tool_name == "get_predecessors" else self._retriever.get_successors
+                resp = fn(
+                    aid,
+                    template=p.get("template"),
+                    time_range=time_range,
+                    cursor=p.get("cursor"),
+                    limit=lim,
+                )
+                truncated = resp.truncated
+                warnings.extend(resp.warnings)
+                items = [it.model_dump(mode="json") for it in resp.items]
+                for it in resp.items:
+                    returned_edge_ids.add(it.edge_id)
+                result_payload = {
+                    "template": resp.template,
+                    "direction": resp.direction,
+                    "items": items,
+                    "next_cursor": resp.next_cursor,
+                    "total_before_limit": resp.total_before_limit,
+                    "metadata": resp.metadata,
+                }
+
+            elif tool_name == "get_process_tree":
+                pid = int(p["process_id"])
+                depth = int(p.get("depth", 2))
+                lim = min(int(p.get("limit", 25)), 50)
+                time_range = None
+                if "time_range" in p and isinstance(p["time_range"], (list, tuple)) and len(p["time_range"]) == 2:
+                    time_range = (p["time_range"][0], p["time_range"][1])
+                resp = self._retriever.get_process_tree(
+                    pid,
+                    depth=depth,
+                    direction=str(p.get("direction", "both")),  # type: ignore[arg-type]
+                    time_range=time_range,
+                    cursor=p.get("cursor"),
+                    limit=lim,
+                )
+                truncated = resp.truncated
+                warnings.extend(resp.warnings)
+                items = [it.model_dump(mode="json") for it in resp.items]
+                for it in resp.items:
+                    returned_edge_ids.add(it.edge_id)
+                result_payload = {
+                    "items": items,
+                    "next_cursor": resp.next_cursor,
+                    "total_before_limit": resp.total_before_limit,
+                    "metadata": resp.metadata,
+                }
+
+            elif tool_name == "get_file_history":
+                fid = int(p["file_id"])
+                lim = min(int(p.get("limit", 25)), 50)
+                time_range = None
+                if "time_range" in p and isinstance(p["time_range"], (list, tuple)) and len(p["time_range"]) == 2:
+                    time_range = (p["time_range"][0], p["time_range"][1])
+                anchor_time_us = int(p["anchor_time_us"]) if p.get("anchor_time_us") is not None else None
+                resp = self._retriever.get_file_history(
+                    fid,
+                    anchor_time_us=anchor_time_us,
+                    direction=str(p.get("direction", "both")),  # type: ignore[arg-type]
+                    time_range=time_range,
+                    cursor=p.get("cursor"),
+                    limit=lim,
+                )
+                truncated = resp.truncated
+                warnings.extend(resp.warnings)
+                items = [it.model_dump(mode="json") for it in resp.items]
+                for it in resp.items:
+                    returned_edge_ids.add(it.edge_id)
+                result_payload = {
+                    "items": items,
+                    "next_cursor": resp.next_cursor,
+                    "total_before_limit": resp.total_before_limit,
+                    "metadata": resp.metadata,
+                }
+
+            elif tool_name == "get_session_activity":
+                sid = int(p["session_id"])
+                lim = min(int(p.get("limit", 25)), 50)
+                time_range = None
+                if "time_range" in p and isinstance(p["time_range"], (list, tuple)) and len(p["time_range"]) == 2:
+                    time_range = (p["time_range"][0], p["time_range"][1])
+                resp = self._retriever.get_session_activity(
+                    sid,
+                    direction=str(p.get("direction", "both")),  # type: ignore[arg-type]
+                    time_range=time_range,
+                    cursor=p.get("cursor"),
+                    limit=lim,
+                )
+                truncated = resp.truncated
+                warnings.extend(resp.warnings)
+                items = [it.model_dump(mode="json") for it in resp.items]
+                for it in resp.items:
+                    returned_edge_ids.add(it.edge_id)
+                result_payload = {
+                    "items": items,
+                    "next_cursor": resp.next_cursor,
+                    "total_before_limit": resp.total_before_limit,
+                    "metadata": resp.metadata,
+                }
+
+            elif tool_name == "search_edges":
+                text = str(p["text"])
+                lim = min(int(p.get("limit", 20)), 50)
+                res = self._repo.search_edges(text, relation=p.get("relation"), limit=lim)
                 truncated = bool(res["truncated"])
                 items = [_compact_edge(it) for it in res["items"]]
                 for it in items:
                     returned_edge_ids.add(it["edge_id"])
-                result_payload = {"items": items, "next_cursor": res["next_cursor"]}
+                result_payload = {"items": items}
 
             elif tool_name == "expand_group":
                 gid = int(p["group_id"])

@@ -147,6 +147,224 @@ class ProvenanceRepository:
             ).fetchone()
             if proc is not None:
                 result["process"] = dict(proc)
+        elif row["type"] == "SESSION":
+            sess = self._conn.execute(
+                "SELECT entity_id, host_id, logon_id, session_id_raw, generation, start_us, end_us, user_id "
+                "FROM sessions WHERE entity_id = ?;",
+                (int(entity_id),),
+            ).fetchone()
+            if sess is not None:
+                result["session"] = dict(sess)
+        elif row["type"] == "FLOW":
+            fl = self._conn.execute(
+                "SELECT flow_id, sensor, uid, src_ip, src_port, dst_ip, dst_port, proto, start_us, end_us, attrs_json "
+                "FROM flows WHERE flow_id = ?;",
+                (int(entity_id),),
+            ).fetchone()
+            if fl is not None:
+                fl_dict = dict(fl)
+                fl_dict["attrs"] = _decode_json(fl_dict.pop("attrs_json", "{}"))
+                result["flow"] = fl_dict
+        return result
+
+    def get_process_instance(self, entity_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT entity_id, host_id, pid, start_us, end_us, upper_bound_us, image_key, parent_id, status "
+            "FROM process_instances WHERE entity_id = ?;",
+            (int(entity_id),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_child_processes(self, parent_id: int, *, limit: int = MAX_LIMIT) -> list[dict[str, Any]]:
+        lim = _clamp_limit(limit)
+        rows = self._conn.execute(
+            "SELECT entity_id, host_id, pid, start_us, end_us, upper_bound_us, image_key, parent_id, status "
+            "FROM process_instances WHERE parent_id = ? ORDER BY start_us, entity_id LIMIT ?;",
+            (int(parent_id), lim),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_session(self, entity_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT entity_id, host_id, logon_id, session_id_raw, generation, start_us, end_us, user_id "
+            "FROM sessions WHERE entity_id = ?;",
+            (int(entity_id),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_flow(self, flow_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT flow_id, sensor, uid, src_ip, src_port, dst_ip, dst_port, proto, start_us, end_us, attrs_json "
+            "FROM flows WHERE flow_id = ?;",
+            (int(flow_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["attrs"] = _decode_json(out.pop("attrs_json", "{}"))
+        return out
+
+    def get_file_versions(self, file_entity_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT version_id, file_entity_id, version_index, start_us, last_write_us, deleted_us, evidence_ids_json "
+            "FROM file_versions WHERE file_entity_id = ? ORDER BY version_index;",
+            (int(file_entity_id),),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["evidence_ids"] = _decode_json(item.pop("evidence_ids_json", "[]"))
+            out.append(item)
+        return out
+
+    def get_ip_leases(
+        self,
+        *,
+        ip: str | None = None,
+        host_id: int | None = None,
+        at_us: int | None = None,
+        limit: int = DEFAULT_LIMIT,
+    ) -> list[dict[str, Any]]:
+        lim = _clamp_limit(limit)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if ip is not None:
+            clauses.append("ip = ?")
+            params.append(ip)
+        if host_id is not None:
+            clauses.append("host_id = ?")
+            params.append(int(host_id))
+        if at_us is not None:
+            clauses.append("(valid_from_us IS NULL OR valid_from_us <= ?)")
+            clauses.append("(valid_to_us IS NULL OR valid_to_us >= ?)")
+            params.extend([int(at_us), int(at_us)])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(lim)
+        rows = self._conn.execute(
+            f"SELECT lease_id, ip, host_id, host_name, mac, valid_from_us, valid_to_us, evidence_ids_json "
+            f"FROM ip_leases {where} ORDER BY valid_from_us, lease_id LIMIT ?;",
+            params,
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["evidence_ids"] = _decode_json(item.pop("evidence_ids_json", "[]"))
+            out.append(item)
+        return out
+
+    def get_entity_degree(self, entity_id: int, *, cap: int = 500) -> dict[str, int]:
+        """有界统计实体的出度与入度，走 edge_by_subject / edge_by_object 索引，避免高连接度节点全扫。"""
+        eid = int(entity_id)
+        lim = max(1, int(cap))
+        out_deg = int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM edges WHERE subject_id = ? LIMIT ?);",
+                (eid, lim),
+            ).fetchone()[0]
+        )
+        in_deg = int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM edges WHERE object_id = ? LIMIT ?);",
+                (eid, lim),
+            ).fetchone()[0]
+        )
+        return {"out_degree": out_deg, "in_degree": in_deg, "total_degree": out_deg + in_deg}
+
+    def get_edges_batch(
+        self,
+        edge_ids: list[int],
+        *,
+        include_evidence: bool = True,
+        evidence_per_edge: int = 6,
+    ) -> dict[int, dict[str, Any]]:
+        """批量读取边及其简要证据，避免 N+1 查询。"""
+        unique_ids = sorted({int(e) for e in edge_ids})
+        if not unique_ids:
+            return {}
+        result: dict[int, dict[str, Any]] = {}
+        chunk_size = 400
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            ph = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(f"SELECT * FROM edges WHERE edge_id IN ({ph});", chunk).fetchall()
+            for r in rows:
+                edge = _row_to_edge_dict(r)
+                if include_evidence:
+                    edge["evidence"] = []
+                result[edge["edge_id"]] = edge
+            if include_evidence and chunk:
+                ev_rows = self._conn.execute(
+                    f"SELECT edge_id, physical_id, role, match_strength FROM edge_evidence "
+                    f"WHERE edge_id IN ({ph}) ORDER BY edge_id, physical_id;",
+                    chunk,
+                ).fetchall()
+                for ev in ev_rows:
+                    ed = result.get(ev["edge_id"])
+                    if ed is not None and len(ed["evidence"]) < evidence_per_edge:
+                        ed["evidence"].append(
+                            {
+                                "physical_id": ev["physical_id"],
+                                "role": ev["role"],
+                                "match_strength": ev["match_strength"],
+                            }
+                        )
+        return result
+
+    def get_entities_batch(self, entity_ids: list[int]) -> dict[int, dict[str, Any]]:
+        """批量读取实体摘要信息。"""
+        unique_ids = sorted({int(e) for e in entity_ids if e is not None})
+        if not unique_ids:
+            return {}
+        result: dict[int, dict[str, Any]] = {}
+        chunk_size = 400
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            ph = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT entity_id, type, canonical_key, display_name, host_id, first_us, last_us, attrs_json "
+                f"FROM entities WHERE entity_id IN ({ph});",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                result[r["entity_id"]] = {
+                    "entity_id": r["entity_id"],
+                    "type": r["type"],
+                    "canonical_key": r["canonical_key"],
+                    "display_name": r["display_name"],
+                    "host_id": r["host_id"],
+                    "first_us": r["first_us"],
+                    "last_us": r["last_us"],
+                    "attrs": _decode_json(r["attrs_json"]),
+                }
+        return result
+
+    def get_edge_risk_scores(
+        self,
+        edge_ids: list[int],
+        *,
+        feature_version: str = "v1",
+    ) -> dict[int, dict[str, float]]:
+        """批量读取 edge_features 中的排序分与规则分。"""
+        unique_ids = sorted({int(e) for e in edge_ids})
+        if not unique_ids:
+            return {}
+        result: dict[int, dict[str, float]] = {}
+        chunk_size = 400
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            ph = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT edge_id, rule_score, rarity_score, context_score, rank_score "
+                f"FROM edge_features WHERE feature_version = ? AND edge_id IN ({ph});",
+                [feature_version, *chunk],
+            ).fetchall()
+            for r in rows:
+                result[r["edge_id"]] = {
+                    "rule_score": float(r["rule_score"]),
+                    "rarity_score": float(r["rarity_score"]),
+                    "context_score": float(r["context_score"]),
+                    "rank_score": float(r["rank_score"]),
+                }
         return result
 
     def get_evidence(
@@ -343,6 +561,49 @@ class ProvenanceRepository:
         return self._query_edges_by_column(
             "flow_id", flow_id, time_range=time_range, cursor=cursor, limit=limit
         )
+
+    def find_by_host_relation(
+        self,
+        host_id: int,
+        relations: list[str],
+        *,
+        time_range: tuple[int | None, int | None] | None = None,
+        unknown_time_only: bool = False,
+        cursor: str | None = None,
+        limit: int = DEFAULT_LIMIT,
+    ) -> dict[str, Any]:
+        """按 (host_id, relation, start_us) 走 edge_by_host_relation 索引查询。"""
+        return self._query_edges_by_column(
+            "host_id",
+            host_id,
+            relations=relations,
+            time_range=time_range,
+            unknown_time_only=unknown_time_only,
+            cursor=cursor,
+            limit=limit,
+        )
+
+    def find_flows_by_uid(self, uid: str, *, sensor: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """按 Zeek UID 检索关联流记录。"""
+        lim = _clamp_limit(limit)
+        if sensor is not None:
+            rows = self._conn.execute(
+                "SELECT flow_id, sensor, uid, src_ip, src_port, dst_ip, dst_port, proto, start_us, end_us, attrs_json "
+                "FROM flows WHERE sensor = ? AND uid = ? LIMIT ?;",
+                (sensor, uid, lim),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT flow_id, sensor, uid, src_ip, src_port, dst_ip, dst_port, proto, start_us, end_us, attrs_json "
+                "FROM flows WHERE uid = ? LIMIT ?;",
+                (uid, lim),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["attrs"] = _decode_json(item.pop("attrs_json", "{}"))
+            out.append(item)
+        return out
 
     def find_links(
         self,

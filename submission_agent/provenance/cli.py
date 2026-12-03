@@ -121,6 +121,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_seed.add_argument("--mock-model", action="store_true", help="使用本地 Mock 模型（不调用真实网关）")
     p_seed.add_argument("--output", type=Path, default=None, help="Seed 运行摘要 JSON 输出路径")
 
+    p_trq = sub.add_parser("trace-query", help="阶段 3.1：关系约束前因/后果单跳检索调试")
+    p_trq.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_trq.add_argument("--edge-id", type=int, required=True, help="锚点 edge_id")
+    p_trq.add_argument("--direction", choices=("backward", "forward"), default="backward", help="检索方向")
+    p_trq.add_argument("--template", type=str, default=None, help="指定检索模板（默认按关系自动选择）")
+    p_trq.add_argument("--limit", type=int, default=25, help="每页最大返回条数")
+    p_trq.add_argument("--cursor", type=str, default=None, help="分页游标")
+
+    p_trace = sub.add_parser("trace", help="阶段 3.3：运行 Trace Agent 双向因果溯源并更新 run.sqlite")
+    p_trace.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_trace.add_argument("--run-db", type=Path, required=True, help="已有种子任务的 run.sqlite 路径")
+    p_trace.add_argument("--run-id", type=str, required=True, help="对应的 run_id")
+    p_trace.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_trace.add_argument("--max-steps", type=int, default=20, help="本次运行最多执行的 trace 任务数")
+    p_trace.add_argument("--mock-model", action="store_true", help="使用本地 Mock 模型（不调用真实网关）")
+    p_trace.add_argument("--output", type=Path, default=None, help="Trace 运行摘要 JSON 输出路径")
+
+    p_wf = sub.add_parser("workflow", help="阶段 3.4：运行或恢复 LangGraph 阶段 2—4 端到端工作流")
+    p_wf.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_wf.add_argument("--work-dir", type=Path, default=None, help="运行库与 checkpoint 输出目录（默认 <build目录>/workflow）")
+    p_wf.add_argument("--run-id", type=str, required=True, help="运行与 LangGraph thread_id")
+    p_wf.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_wf.add_argument("--max-seed-candidates", type=int, default=16, help="首轮送入 Seed Agent 的最大候选数")
+    p_wf.add_argument("--max-trace-steps", type=int, default=12, help="溯源最多执行的任务步数")
+    p_wf.add_argument("--max-calls", type=int, default=None, help="单场景模型调用保护上限")
+    p_wf.add_argument("--resume", action="store_true", help="从已有 checkpoint 断点恢复")
+    p_wf.add_argument("--mock-model", action="store_true", help="使用本地 Mock 模型（不调用真实网关）")
+    p_wf.add_argument("--output-prediction", type=Path, default=None, help="可选 predict.json 导出路径")
+
     p_run = sub.add_parser("run", help="运行场景调度器（支持 --mock-model）")
     p_run.add_argument("--data-root", type=Path, required=True, help="包含多个场景的只读根目录")
     p_run.add_argument("--answer-root", type=Path, required=True, help="预测结果输出目录")
@@ -291,6 +320,78 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))
         return 0 if summary.stop_reason in ("COMPLETE", "NO_CANDIDATES") else 1
+
+    if args.command == "trace-query":
+        from submission_agent.provenance.storage.repository import ProvenanceRepository
+        from submission_agent.provenance.tracing.retrieval import CausalRetriever
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        cfg = load_config()
+        with ProvenanceRepository(db_path) as repo:
+            retriever = CausalRetriever(repo, config=cfg.trace, feature_version=cfg.detection.feature_version)
+            if args.direction == "backward":
+                resp = retriever.get_predecessors(
+                    args.edge_id, template=args.template, cursor=args.cursor, limit=args.limit
+                )
+            else:
+                resp = retriever.get_successors(
+                    args.edge_id, template=args.template, cursor=args.cursor, limit=args.limit
+                )
+        print(json.dumps(resp.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "trace":
+        from submission_agent.provenance.agents.model_client import ModelClient
+        from submission_agent.provenance.agents.trace import run_trace_stage
+        from submission_agent.provenance.budget import BudgetManager
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        cfg = load_config()
+        budget = BudgetManager(cfg.budget, cfg.model)
+        client = ModelClient.from_env(cfg.model, budget, use_mock=args.mock_model)
+        summary = run_trace_stage(
+            db_path,
+            args.run_db,
+            model_client=client,
+            run_id=args.run_id,
+            config=cfg,
+            feature_version=args.feature_version,
+            max_steps=args.max_steps,
+            output_summary_path=args.output,
+        )
+        print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if summary.stop_reason in ("COMPLETE", "MAX_STEPS_REACHED") else 1
+
+    if args.command == "workflow":
+        from submission_agent.provenance.agents.model_client import ModelClient
+        from submission_agent.provenance.budget import BudgetManager
+        from submission_agent.provenance.workflow.graph import run_scenario_workflow
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        work_dir = args.work_dir or (db_path.parent / "workflow")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        run_db_path = work_dir / "run.sqlite"
+        ckpt_path = work_dir / "checkpoints.sqlite"
+
+        cfg = load_config()
+        budget = BudgetManager(cfg.budget, cfg.model)
+        client = ModelClient.from_env(cfg.model, budget, use_mock=args.mock_model)
+        final_state = run_scenario_workflow(
+            db_path,
+            run_db_path,
+            ckpt_path,
+            model_client=client,
+            run_id=args.run_id,
+            config=cfg,
+            feature_version=args.feature_version,
+            max_seed_candidates=args.max_seed_candidates,
+            max_trace_steps=args.max_trace_steps,
+            remaining_calls=args.max_calls,
+            prediction_output_path=args.output_prediction,
+            resume=args.resume,
+        )
+        print(json.dumps(final_state, ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "run":
         from submission_agent.runner import run_from_paths

@@ -2,10 +2,12 @@
 
 from submission_agent.provenance.tools.readonly import (
     ALLOWED_SEED_TOOLS,
+    ALLOWED_TRACE_TOOLS,
     ReadOnlyToolExecutor,
 )
 
 __all__ = [
     "ALLOWED_SEED_TOOLS",
+    "ALLOWED_TRACE_TOOLS",
     "ReadOnlyToolExecutor",
 ]

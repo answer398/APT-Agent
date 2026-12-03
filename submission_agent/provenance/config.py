@@ -73,6 +73,7 @@ class TraceConfig(BaseModel):
     initial_depth: int = Field(default=3, ge=1, le=12)
     max_depth: int = Field(default=6, ge=1, le=12)
     neighbor_limit: int = Field(default=25, ge=1, le=50)
+    prompt_candidate_limit: int = Field(default=12, ge=1, le=50)
     weak_window_seconds: int = Field(default=300, ge=1)
     max_tasks: int = Field(default=200, ge=1)
     stagnation_rounds: int = Field(default=2, ge=1)

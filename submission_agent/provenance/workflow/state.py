@@ -1,0 +1,48 @@
+"""阶段 3.4：LangGraph 工作流状态定义（仅保留轻量游标、ID 与预算计数，不存放整库或长消息历史）。"""
+
+from __future__ import annotations
+
+from typing import Any, Literal, TypedDict
+
+RouteAfterFetch = Literal["seed", "trace", "audit"]
+RouteAfterSeeds = Literal["seed", "trace", "audit"]
+RouteAfterPop = Literal["retrieve", "audit"]
+RouteAfterAudit = Literal["seed", "trace", "export"]
+
+
+class RunState(TypedDict, total=False):
+    run_id: str
+    scenario_id: str
+    build_id: str
+    feature_version: str
+    phase: str
+
+    # 阶段 2 种子分页游标与当前批次轻量状态
+    seed_cursor: dict[str, Any]
+    current_seed_batch_ids: list[int]
+    seed_batch_output: dict[str, Any] | None
+
+    # 阶段 3 溯源当前任务与单步轻量状态
+    current_task_id: int | None
+    current_graph_id: int | None
+    current_candidate_ids: list[int]
+    current_query_id: str | None
+    trace_step_output: dict[str, Any] | None
+    trace_steps_done: int
+    max_trace_steps: int
+
+    # 阶段 4 审计轮次与桩状态（阶段 4 未实现前显式标注 STUB）
+    audit_round: int
+    audit_status: str
+    audit_summary: dict[str, Any]
+
+    # 预算保护与路由
+    remaining_calls: int
+    budget_run_id: str
+    stop_reason: str | None
+    next_route: str
+
+    # 汇总与导出路径
+    exported_prediction_path: str | None
+    stats: dict[str, Any]
+    warnings: list[str]

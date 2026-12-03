@@ -37,6 +37,7 @@ trace:
   initial_depth: 3
   max_depth: 6
   neighbor_limit: 25
+  prompt_candidate_limit: 12
   weak_window_seconds: 300
   max_tasks: 200
   stagnation_rounds: 2

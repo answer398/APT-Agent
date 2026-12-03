@@ -50,7 +50,12 @@ CREATE TABLE IF NOT EXISTS attack_graphs (
     seed_edge_id INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'ACTIVE',
     canonical_graph_id INTEGER REFERENCES attack_graphs(graph_id),
+    stagnation_rounds INTEGER NOT NULL DEFAULT 0,
+    tasks_executed INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    open_questions_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
+    updated_at REAL NOT NULL DEFAULT 0.0,
     UNIQUE(run_id, seed_edge_id)
 );
 
@@ -166,6 +171,25 @@ def _jload(raw: str | None) -> Any:
         return {}
 
 
+def make_task_dedup_key(
+    *,
+    graph_id: int,
+    anchor_edge_id: int,
+    direction: str,
+    template: str,
+    entity_id: int | None = None,
+    time_start_us: int | None = None,
+    time_end_us: int | None = None,
+    cursor: str | None = None,
+) -> str:
+    """构造确定性任务去重键（含 graph、anchor、direction、template、entity、时间窗与游标）。"""
+    ent_part = "-" if entity_id is None else str(int(entity_id))
+    ts_part = "-" if time_start_us is None else str(int(time_start_us))
+    te_part = "-" if time_end_us is None else str(int(time_end_us))
+    cur_part = cursor if cursor else "-"
+    return f"g{int(graph_id)}:e{int(anchor_edge_id)}:{direction}:{template}:ent{ent_part}:t{ts_part}_{te_part}:c{cur_part}"
+
+
 class RunStore:
     """运行态黑板仓储，管理 run.sqlite 的事务写入与幂等恢复。"""
 
@@ -178,7 +202,25 @@ class RunStore:
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.executescript(RUN_SCHEMA_DDL)
+        self._migrate_schema()
         self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        """向后兼容已存在的 run.sqlite，按需补充新增列。"""
+        cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(attack_graphs);").fetchall()
+        }
+        additions = [
+            ("stagnation_rounds", "INTEGER NOT NULL DEFAULT 0"),
+            ("tasks_executed", "INTEGER NOT NULL DEFAULT 0"),
+            ("stop_reason", "TEXT"),
+            ("open_questions_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("updated_at", "REAL NOT NULL DEFAULT 0.0"),
+        ]
+        for col_name, col_def in additions:
+            if col_name not in cols:
+                self._conn.execute(f"ALTER TABLE attack_graphs ADD COLUMN {col_name} {col_def};")
 
     def close(self) -> None:
         self._conn.close()
@@ -356,9 +398,10 @@ class RunStore:
 
             if create_trace_tasks:
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO attack_graphs (run_id, seed_edge_id, status, created_at) "
-                    "VALUES (?, ?, 'ACTIVE', ?);",
-                    (run_id, int(edge_id), now),
+                    "INSERT OR IGNORE INTO attack_graphs "
+                    "(run_id, seed_edge_id, status, open_questions_json, created_at, updated_at) "
+                    "VALUES (?, ?, 'ACTIVE', ?, ?, ?);",
+                    (run_id, int(edge_id), _jdump(questions), now, now),
                 )
                 row = self._conn.execute(
                     "SELECT graph_id FROM attack_graphs WHERE run_id = ? AND seed_edge_id = ?;",
@@ -366,8 +409,9 @@ class RunStore:
                 ).fetchone()
                 graph_id = int(row["graph_id"])
                 self._conn.execute(
-                    "UPDATE attack_graphs SET canonical_graph_id = COALESCE(canonical_graph_id, ?) WHERE graph_id = ?;",
-                    (graph_id, graph_id),
+                    "UPDATE attack_graphs SET canonical_graph_id = COALESCE(canonical_graph_id, ?), "
+                    "open_questions_json = ?, updated_at = ? WHERE graph_id = ?;",
+                    (graph_id, _jdump(questions), now, graph_id),
                 )
 
                 role = "ATTACK" if verdict == "SUSPICIOUS" else "DEFER"
@@ -378,7 +422,12 @@ class RunStore:
                 )
 
                 for direction in ("backward", "forward"):
-                    dedup_key = f"g{graph_id}:e{edge_id}:{direction}:AUTO:d0"
+                    dedup_key = make_task_dedup_key(
+                        graph_id=graph_id,
+                        anchor_edge_id=int(edge_id),
+                        direction=direction,
+                        template="AUTO",
+                    )
                     cur = self._conn.execute(
                         "INSERT OR IGNORE INTO trace_tasks "
                         "(run_id, graph_id, anchor_edge_id, direction, template, depth, priority, status, dedup_key, created_at, updated_at) "
@@ -437,3 +486,618 @@ class RunStore:
             (run_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_graph(self, graph_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM attack_graphs WHERE graph_id = ?;",
+            (int(graph_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        d = dict(row)
+        d["open_questions"] = _jload(d.pop("open_questions_json", "[]")) or []
+        return d
+
+    def resolve_canonical_graph_id(self, graph_id: int) -> int:
+        """若子图已合并，解析到其最终 canonical_graph_id。"""
+        cur = int(graph_id)
+        seen: set[int] = set()
+        while cur not in seen:
+            seen.add(cur)
+            row = self._conn.execute(
+                "SELECT canonical_graph_id, status FROM attack_graphs WHERE graph_id = ?;",
+                (cur,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"graph_id={cur} 不存在")
+            canon = row["canonical_graph_id"]
+            if canon is None or int(canon) == cur or row["status"] != "MERGED":
+                return cur
+            cur = int(canon)
+        return cur
+
+    def list_graphs(self, run_id: str, *, statuses: list[str] | None = None) -> list[dict[str, Any]]:
+        clauses = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if statuses:
+            ph = ",".join("?" for _ in statuses)
+            clauses.append(f"status IN ({ph})")
+            params.extend(statuses)
+        rows = self._conn.execute(
+            f"SELECT * FROM attack_graphs WHERE {' AND '.join(clauses)} ORDER BY graph_id;",
+            params,
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["open_questions"] = _jload(d.pop("open_questions_json", "[]")) or []
+            out.append(d)
+        return out
+
+    def list_graph_members(self, graph_id: int, *, roles: list[str] | None = None) -> list[dict[str, Any]]:
+        clauses = ["graph_id = ?"]
+        params: list[Any] = [int(graph_id)]
+        if roles:
+            ph = ",".join("?" for _ in roles)
+            clauses.append(f"role IN ({ph})")
+            params.extend(roles)
+        rows = self._conn.execute(
+            f"SELECT * FROM graph_members WHERE {' AND '.join(clauses)} ORDER BY edge_id;",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_causal_links(self, graph_id: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM causal_links WHERE graph_id = ? ORDER BY link_id;",
+            (int(graph_id),),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["evidence_ids"] = _jload(d.pop("evidence_ids_json", "[]")) or []
+            out.append(d)
+        return out
+
+    def get_trace_task(self, task_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM trace_tasks WHERE task_id = ?;",
+            (int(task_id),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_decisions(self, run_id: str, *, stage: str | None = None) -> list[dict[str, Any]]:
+        clauses = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if stage:
+            clauses.append("stage = ?")
+            params.append(stage)
+        rows = self._conn.execute(
+            f"SELECT * FROM decisions WHERE {' AND '.join(clauses)} ORDER BY decision_id;",
+            params,
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["input_refs"] = _jload(d.pop("input_refs_json", "{}"))
+            d["output"] = _jload(d.pop("output_json", "{}"))
+            out.append(d)
+        return out
+
+    def has_decision_operation(self, run_id: str, operation_key: str) -> int | None:
+        row = self._conn.execute(
+            "SELECT decision_id FROM decisions WHERE run_id = ? AND operation_key = ?;",
+            (run_id, operation_key),
+        ).fetchone()
+        return int(row["decision_id"]) if row is not None else None
+
+    def recover_interrupted_tasks(self, run_id: str) -> dict[str, int]:
+        """崩溃恢复：已幂等提交 decision 的 RUNNING 任务标 DONE，未提交的重置为 PENDING。"""
+        now = time.time()
+        requeued = 0
+        finalized = 0
+        with self._conn:
+            running_rows = self._conn.execute(
+                "SELECT task_id FROM trace_tasks WHERE run_id = ? AND status = 'RUNNING' ORDER BY task_id;",
+                (run_id,),
+            ).fetchall()
+            for r in running_rows:
+                tid = int(r["task_id"])
+                op_key = f"trace:task:{tid}"
+                committed = self._conn.execute(
+                    "SELECT 1 FROM decisions WHERE run_id = ? AND operation_key = ?;",
+                    (run_id, op_key),
+                ).fetchone()
+                if committed is not None:
+                    self._conn.execute(
+                        "UPDATE trace_tasks SET status = 'DONE', updated_at = ? WHERE task_id = ?;",
+                        (now, tid),
+                    )
+                    finalized += 1
+                else:
+                    self._conn.execute(
+                        "UPDATE trace_tasks SET status = 'PENDING', updated_at = ? WHERE task_id = ?;",
+                        (now, tid),
+                    )
+                    requeued += 1
+        return {"requeued": requeued, "finalized": finalized}
+
+    def enqueue_trace_task(
+        self,
+        *,
+        run_id: str,
+        graph_id: int,
+        anchor_edge_id: int,
+        direction: str,
+        template: str,
+        depth: int,
+        priority: float,
+        entity_id: int | None = None,
+        time_start_us: int | None = None,
+        time_end_us: int | None = None,
+        cursor: str | None = None,
+    ) -> int | None:
+        """幂等入队一条溯源任务；若 dedup_key 已存在则返回 None。"""
+        now = time.time()
+        canon_gid = self.resolve_canonical_graph_id(graph_id)
+        dedup_key = make_task_dedup_key(
+            graph_id=canon_gid,
+            anchor_edge_id=int(anchor_edge_id),
+            direction=direction,
+            template=template,
+            entity_id=entity_id,
+            time_start_us=time_start_us,
+            time_end_us=time_end_us,
+            cursor=cursor,
+        )
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO trace_tasks "
+                "(run_id, graph_id, anchor_edge_id, direction, template, entity_id, "
+                " time_start_us, time_end_us, depth, cursor, priority, status, dedup_key, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
+                (
+                    run_id,
+                    canon_gid,
+                    int(anchor_edge_id),
+                    direction,
+                    template,
+                    int(entity_id) if entity_id is not None else None,
+                    int(time_start_us) if time_start_us is not None else None,
+                    int(time_end_us) if time_end_us is not None else None,
+                    int(depth),
+                    cursor,
+                    float(priority),
+                    dedup_key,
+                    now,
+                    now,
+                ),
+            )
+            if cur.rowcount > 0 and cur.lastrowid:
+                return int(cur.lastrowid)
+        return None
+
+    def count_executed_tasks(self, run_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM trace_tasks WHERE run_id = ? AND status IN ('RUNNING', 'DONE', 'FAILED');",
+            (run_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def pop_next_trace_task(
+        self,
+        run_id: str,
+        *,
+        max_total_tasks: int | None = None,
+        max_tasks_per_graph: int | None = None,
+    ) -> dict[str, Any] | None:
+        """公平轮询弹出下一条 PENDING 任务（优先已执行任务数最少的 ACTIVE 子图，其次按优先级与深度）。"""
+        now = time.time()
+        with self._conn:
+            if max_total_tasks is not None:
+                done_total = self.count_executed_tasks(run_id)
+                if done_total >= max_total_tasks:
+                    self._conn.execute(
+                        "UPDATE attack_graphs SET status = 'BUDGET_EXHAUSTED', "
+                        "stop_reason = COALESCE(stop_reason, 'MAX_TASKS_REACHED'), updated_at = ? "
+                        "WHERE run_id = ? AND status = 'ACTIVE';",
+                        (now, run_id),
+                    )
+                    return None
+
+            # 若有单图任务上限，先把超限的 ACTIVE 子图标为 BUDGET_EXHAUSTED
+            if max_tasks_per_graph is not None:
+                self._conn.execute(
+                    "UPDATE attack_graphs SET status = 'BUDGET_EXHAUSTED', "
+                    "stop_reason = COALESCE(stop_reason, 'GRAPH_TASK_LIMIT'), updated_at = ? "
+                    "WHERE run_id = ? AND status = 'ACTIVE' AND tasks_executed >= ?;",
+                    (now, run_id, int(max_tasks_per_graph)),
+                )
+
+            row = self._conn.execute(
+                "SELECT t.* FROM trace_tasks t "
+                "JOIN attack_graphs g ON g.graph_id = t.graph_id "
+                "WHERE t.run_id = ? AND t.status = 'PENDING' AND g.status = 'ACTIVE' "
+                "ORDER BY g.tasks_executed ASC, t.priority DESC, t.depth ASC, t.task_id ASC "
+                "LIMIT 1;",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                # 将没有 PENDING 任务的 ACTIVE 子图标为 QUIESCENT
+                self._conn.execute(
+                    "UPDATE attack_graphs SET status = 'QUIESCENT', "
+                    "stop_reason = COALESCE(stop_reason, 'QUEUE_EMPTY'), updated_at = ? "
+                    "WHERE run_id = ? AND status = 'ACTIVE' AND NOT EXISTS ("
+                    "  SELECT 1 FROM trace_tasks t WHERE t.graph_id = attack_graphs.graph_id AND t.status IN ('PENDING','RUNNING')"
+                    ");",
+                    (now, run_id),
+                )
+                return None
+
+            task_id = int(row["task_id"])
+            self._conn.execute(
+                "UPDATE trace_tasks SET status = 'RUNNING', updated_at = ? WHERE task_id = ?;",
+                (now, task_id),
+            )
+            task = dict(row)
+            task["status"] = "RUNNING"
+            task["updated_at"] = now
+            return task
+
+    def fail_trace_task(self, task_id: int, *, reason: str = "") -> None:
+        now = time.time()
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT graph_id FROM trace_tasks WHERE task_id = ?;",
+                (int(task_id),),
+            ).fetchone()
+            self._conn.execute(
+                "UPDATE trace_tasks SET status = 'FAILED', updated_at = ? WHERE task_id = ?;",
+                (now, int(task_id)),
+            )
+            if row is not None:
+                self._conn.execute(
+                    "UPDATE attack_graphs SET tasks_executed = tasks_executed + 1, updated_at = ? WHERE graph_id = ?;",
+                    (now, int(row["graph_id"])),
+                )
+
+    def commit_trace_step(
+        self,
+        *,
+        run_id: str,
+        task_id: int,
+        graph_id: int,
+        model: str,
+        prompt_version: str,
+        input_refs: dict[str, Any],
+        output_payload: dict[str, Any],
+        member_updates: list[dict[str, Any]],
+        causal_links: list[dict[str, Any]],
+        new_tasks: list[dict[str, Any]],
+        new_questions: list[str],
+        stagnation_limit: int = 2,
+        operation_key: str | None = None,
+    ) -> dict[str, Any]:
+        """单事务原子幂等提交单次溯源决策、图成员、因果边、新任务与停滞状态。"""
+        now = time.time()
+        op_key = operation_key or f"trace:task:{int(task_id)}"
+        canon_gid = self.resolve_canonical_graph_id(graph_id)
+
+        role_rank = {"ATTACK": 4, "CONTEXT": 3, "DEFER": 2, "REJECT": 1}
+
+        with self._conn:
+            existing_dec = self._conn.execute(
+                "SELECT decision_id FROM decisions WHERE run_id = ? AND operation_key = ?;",
+                (run_id, op_key),
+            ).fetchone()
+            if existing_dec is not None:
+                # 幂等重放：确保任务状态已为 DONE，不重复写图或累加计数
+                self._conn.execute(
+                    "UPDATE trace_tasks SET status = 'DONE', updated_at = ? WHERE task_id = ?;",
+                    (now, int(task_id)),
+                )
+                return {
+                    "idempotent_replay": True,
+                    "decision_id": int(existing_dec["decision_id"]),
+                    "graph_id": canon_gid,
+                    "added_members": 0,
+                    "added_links": 0,
+                    "enqueued_tasks": 0,
+                }
+
+            cur = self._conn.execute(
+                "INSERT INTO decisions "
+                "(run_id, stage, task_id, operation_key, model, prompt_version, input_refs_json, output_json, created_at) "
+                "VALUES (?, 'trace', ?, ?, ?, ?, ?, ?, ?);",
+                (
+                    run_id,
+                    int(task_id),
+                    op_key,
+                    model,
+                    prompt_version,
+                    _jdump(input_refs),
+                    _jdump(output_payload),
+                    now,
+                ),
+            )
+            decision_id = int(cur.lastrowid or 0)
+
+            added_facts = 0
+            added_members = 0
+            for m in member_updates:
+                eid = int(m["edge_id"])
+                new_role = str(m["role"])
+                conf = str(m.get("confidence", "MEDIUM"))
+                reason = str(m.get("reason", ""))
+                prev = self._conn.execute(
+                    "SELECT role FROM graph_members WHERE graph_id = ? AND edge_id = ?;",
+                    (canon_gid, eid),
+                ).fetchone()
+                if prev is None:
+                    self._conn.execute(
+                        "INSERT INTO graph_members (graph_id, edge_id, role, confidence, decision_id, reason) "
+                        "VALUES (?, ?, ?, ?, ?, ?);",
+                        (canon_gid, eid, new_role, conf, decision_id, reason),
+                    )
+                    added_members += 1
+                    if new_role in ("ATTACK", "CONTEXT"):
+                        added_facts += 1
+                else:
+                    # 仅当新角色优先级高于旧角色时升级（如 DEFER -> ATTACK），避免误降级已确认攻击边
+                    if role_rank.get(new_role, 0) > role_rank.get(str(prev["role"]), 0):
+                        self._conn.execute(
+                            "UPDATE graph_members SET role = ?, confidence = ?, decision_id = ?, reason = ? "
+                            "WHERE graph_id = ? AND edge_id = ?;",
+                            (new_role, conf, decision_id, reason, canon_gid, eid),
+                        )
+                        if new_role in ("ATTACK", "CONTEXT"):
+                            added_facts += 1
+
+            added_links = 0
+            for lk in causal_links:
+                c_lk = self._conn.execute(
+                    "INSERT OR IGNORE INTO causal_links "
+                    "(graph_id, from_edge_id, to_edge_id, link_type, strength, evidence_ids_json, reason) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?);",
+                    (
+                        canon_gid,
+                        int(lk["from_edge_id"]),
+                        int(lk["to_edge_id"]),
+                        str(lk["link_type"]),
+                        str(lk.get("strength", "MEDIUM")),
+                        _jdump(lk.get("evidence_ids") or []),
+                        str(lk.get("reason", "")),
+                    ),
+                )
+                if c_lk.rowcount > 0:
+                    added_links += 1
+
+            enqueued_tasks = 0
+            for nt in new_tasks:
+                d_key = make_task_dedup_key(
+                    graph_id=canon_gid,
+                    anchor_edge_id=int(nt["anchor_edge_id"]),
+                    direction=str(nt["direction"]),
+                    template=str(nt.get("template", "AUTO")),
+                    entity_id=nt.get("entity_id"),
+                    time_start_us=nt.get("time_start_us"),
+                    time_end_us=nt.get("time_end_us"),
+                    cursor=nt.get("cursor"),
+                )
+                c_t = self._conn.execute(
+                    "INSERT OR IGNORE INTO trace_tasks "
+                    "(run_id, graph_id, anchor_edge_id, direction, template, entity_id, "
+                    " time_start_us, time_end_us, depth, cursor, priority, status, dedup_key, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
+                    (
+                        run_id,
+                        canon_gid,
+                        int(nt["anchor_edge_id"]),
+                        str(nt["direction"]),
+                        str(nt.get("template", "AUTO")),
+                        int(nt["entity_id"]) if nt.get("entity_id") is not None else None,
+                        int(nt["time_start_us"]) if nt.get("time_start_us") is not None else None,
+                        int(nt["time_end_us"]) if nt.get("time_end_us") is not None else None,
+                        int(nt.get("depth", 1)),
+                        nt.get("cursor"),
+                        float(nt.get("priority", 50.0)),
+                        d_key,
+                        now,
+                        now,
+                    ),
+                )
+                if c_t.rowcount > 0:
+                    enqueued_tasks += 1
+
+            # 合并开放问题并计算是否停滞
+            g_row = self._conn.execute(
+                "SELECT open_questions_json, stagnation_rounds, tasks_executed FROM attack_graphs WHERE graph_id = ?;",
+                (canon_gid,),
+            ).fetchone()
+            prev_qs: list[str] = _jload(g_row["open_questions_json"]) if g_row else []
+            prev_q_set = set(prev_qs)
+            added_qs = [q.strip() for q in new_questions if q and q.strip() and q.strip() not in prev_q_set]
+            merged_qs = prev_qs + added_qs
+
+            prev_stag = int(g_row["stagnation_rounds"]) if g_row else 0
+            new_stag = 0 if (added_facts > 0 or added_links > 0 or len(added_qs) > 0) else (prev_stag + 1)
+            new_exec = (int(g_row["tasks_executed"]) if g_row else 0) + 1
+
+            self._conn.execute(
+                "UPDATE trace_tasks SET status = 'DONE', updated_at = ? WHERE task_id = ?;",
+                (now, int(task_id)),
+            )
+
+            # 检查是否还有剩余 PENDING 任务
+            pending_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM trace_tasks WHERE graph_id = ? AND status = 'PENDING';",
+                    (canon_gid,),
+                ).fetchone()[0]
+            )
+            new_status = "ACTIVE"
+            stop_reason: str | None = None
+            if new_stag >= stagnation_limit:
+                new_status = "QUIESCENT"
+                stop_reason = "STAGNATION"
+            elif pending_cnt == 0:
+                new_status = "QUIESCENT"
+                stop_reason = "QUEUE_EMPTY"
+
+            self._conn.execute(
+                "UPDATE attack_graphs SET status = ?, stop_reason = ?, stagnation_rounds = ?, "
+                "tasks_executed = ?, open_questions_json = ?, updated_at = ? WHERE graph_id = ?;",
+                (new_status, stop_reason, new_stag, new_exec, _jdump(merged_qs), now, canon_gid),
+            )
+
+        return {
+            "idempotent_replay": False,
+            "decision_id": decision_id,
+            "graph_id": canon_gid,
+            "added_members": added_members,
+            "added_links": added_links,
+            "enqueued_tasks": enqueued_tasks,
+            "stagnation_rounds": new_stag,
+            "graph_status": new_status,
+            "stop_reason": stop_reason,
+        }
+
+    def merge_graphs(
+        self,
+        *,
+        run_id: str,
+        source_graph_id: int,
+        target_graph_id: int,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """事务合并两个攻击子图，保留原图记录、成员（取高优先级角色）、因果边、问题与未完成任务。"""
+        now = time.time()
+        src = self.resolve_canonical_graph_id(source_graph_id)
+        dst = self.resolve_canonical_graph_id(target_graph_id)
+        if src == dst:
+            return {"merged": False, "canonical_graph_id": dst, "reason": "已是同一子图"}
+
+        role_rank = {"ATTACK": 4, "CONTEXT": 3, "DEFER": 2, "REJECT": 1}
+
+        with self._conn:
+            src_row = self._conn.execute("SELECT * FROM attack_graphs WHERE graph_id = ?;", (src,)).fetchone()
+            dst_row = self._conn.execute("SELECT * FROM attack_graphs WHERE graph_id = ?;", (dst,)).fetchone()
+            if src_row is None or dst_row is None:
+                raise ValueError(f"合并失败：子图不存在 ({src} -> {dst})")
+            if src_row["run_id"] != run_id or dst_row["run_id"] != run_id:
+                raise ValueError("禁止跨 run 合并子图")
+
+            # 1) 合并图成员
+            moved_members = 0
+            for m in self._conn.execute("SELECT * FROM graph_members WHERE graph_id = ?;", (src,)).fetchall():
+                prev = self._conn.execute(
+                    "SELECT role FROM graph_members WHERE graph_id = ? AND edge_id = ?;",
+                    (dst, m["edge_id"]),
+                ).fetchone()
+                if prev is None:
+                    self._conn.execute(
+                        "INSERT INTO graph_members (graph_id, edge_id, role, confidence, decision_id, reason) "
+                        "VALUES (?, ?, ?, ?, ?, ?);",
+                        (dst, m["edge_id"], m["role"], m["confidence"], m["decision_id"], m["reason"]),
+                    )
+                    moved_members += 1
+                elif role_rank.get(str(m["role"]), 0) > role_rank.get(str(prev["role"]), 0):
+                    self._conn.execute(
+                        "UPDATE graph_members SET role = ?, confidence = ?, decision_id = ?, reason = ? "
+                        "WHERE graph_id = ? AND edge_id = ?;",
+                        (m["role"], m["confidence"], m["decision_id"], m["reason"], dst, m["edge_id"]),
+                    )
+
+            # 2) 合并因果边
+            moved_links = 0
+            for lk in self._conn.execute("SELECT * FROM causal_links WHERE graph_id = ?;", (src,)).fetchall():
+                c_lk = self._conn.execute(
+                    "INSERT OR IGNORE INTO causal_links "
+                    "(graph_id, from_edge_id, to_edge_id, link_type, strength, evidence_ids_json, reason) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?);",
+                    (
+                        dst,
+                        lk["from_edge_id"],
+                        lk["to_edge_id"],
+                        lk["link_type"],
+                        lk["strength"],
+                        lk["evidence_ids_json"],
+                        lk["reason"],
+                    ),
+                )
+                if c_lk.rowcount > 0:
+                    moved_links += 1
+
+            # 3) 迁移 PENDING 任务（按目标图重写 dedup_key，避免重复）
+            migrated_tasks = 0
+            for t in self._conn.execute(
+                "SELECT * FROM trace_tasks WHERE graph_id = ? AND status = 'PENDING';",
+                (src,),
+            ).fetchall():
+                new_dkey = make_task_dedup_key(
+                    graph_id=dst,
+                    anchor_edge_id=int(t["anchor_edge_id"]),
+                    direction=str(t["direction"]),
+                    template=str(t["template"]),
+                    entity_id=t["entity_id"],
+                    time_start_us=t["time_start_us"],
+                    time_end_us=t["time_end_us"],
+                    cursor=t["cursor"],
+                )
+                c_t = self._conn.execute(
+                    "INSERT OR IGNORE INTO trace_tasks "
+                    "(run_id, graph_id, anchor_edge_id, direction, template, entity_id, "
+                    " time_start_us, time_end_us, depth, cursor, priority, status, dedup_key, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
+                    (
+                        run_id,
+                        dst,
+                        t["anchor_edge_id"],
+                        t["direction"],
+                        t["template"],
+                        t["entity_id"],
+                        t["time_start_us"],
+                        t["time_end_us"],
+                        t["depth"],
+                        t["cursor"],
+                        t["priority"],
+                        new_dkey,
+                        now,
+                        now,
+                    ),
+                )
+                if c_t.rowcount > 0:
+                    migrated_tasks += 1
+                self._conn.execute(
+                    "UPDATE trace_tasks SET status = 'DONE', updated_at = ? WHERE task_id = ?;",
+                    (now, t["task_id"]),
+                )
+
+            # 4) 合并开放问题与更新状态
+            src_qs = _jload(src_row["open_questions_json"]) or []
+            dst_qs = _jload(dst_row["open_questions_json"]) or []
+            merged_qs = list(dict.fromkeys([*dst_qs, *src_qs]))
+
+            self._conn.execute(
+                "UPDATE attack_graphs SET status = 'MERGED', canonical_graph_id = ?, "
+                "stop_reason = ?, updated_at = ? WHERE graph_id = ?;",
+                (dst, f"MERGED_INTO:{dst}" + (f" ({reason})" if reason else ""), now, src),
+            )
+            # 若目标图因原任务迁移获得新 PENDING 任务，恢复为 ACTIVE
+            new_dst_status = dst_row["status"]
+            if migrated_tasks > 0 and new_dst_status == "QUIESCENT":
+                new_dst_status = "ACTIVE"
+            self._conn.execute(
+                "UPDATE attack_graphs SET status = ?, open_questions_json = ?, stagnation_rounds = 0, updated_at = ? "
+                "WHERE graph_id = ?;",
+                (new_dst_status, _jdump(merged_qs), now, dst),
+            )
+
+        return {
+            "merged": True,
+            "source_graph_id": src,
+            "canonical_graph_id": dst,
+            "moved_members": moved_members,
+            "moved_links": moved_links,
+            "migrated_tasks": migrated_tasks,
+        }

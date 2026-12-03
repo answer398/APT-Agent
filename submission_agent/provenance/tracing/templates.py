@@ -1,0 +1,228 @@
+"""阶段 3.1：关系扩展模板注册表与语义约束定义（对应设计文档 6.1 节）。"""
+
+from __future__ import annotations
+
+TEMPLATE_PROCESS_HISTORY = "PROCESS_HISTORY"
+TEMPLATE_FILE_HISTORY = "FILE_HISTORY"
+TEMPLATE_FLOW_CONTEXT = "FLOW_CONTEXT"
+TEMPLATE_SESSION_ACTIVITY = "SESSION_ACTIVITY"
+TEMPLATE_PROCESS_ACCESS = "PROCESS_ACCESS"
+TEMPLATE_REGISTRY_HISTORY = "REGISTRY_HISTORY"
+TEMPLATE_CROSS_HOST_AUTH = "CROSS_HOST_AUTH"
+TEMPLATE_NEIGHBORS_FALLBACK = "NEIGHBORS_FALLBACK"
+
+ALL_TEMPLATES: frozenset[str] = frozenset(
+    {
+        TEMPLATE_PROCESS_HISTORY,
+        TEMPLATE_FILE_HISTORY,
+        TEMPLATE_FLOW_CONTEXT,
+        TEMPLATE_SESSION_ACTIVITY,
+        TEMPLATE_PROCESS_ACCESS,
+        TEMPLATE_REGISTRY_HISTORY,
+        TEMPLATE_CROSS_HOST_AUTH,
+        TEMPLATE_NEIGHBORS_FALLBACK,
+    }
+)
+
+FILE_WRITE_RELATIONS: tuple[str, ...] = ("CREATE_FILE", "WRITE_FILE")
+FILE_READ_RELATIONS: tuple[str, ...] = ("READ_FILE", "LOAD_MODULE")
+FILE_DELETE_RELATIONS: tuple[str, ...] = ("DELETE_FILE",)
+FILE_ALL_RELATIONS: tuple[str, ...] = (
+    "CREATE_FILE",
+    "WRITE_FILE",
+    "READ_FILE",
+    "LOAD_MODULE",
+    "DELETE_FILE",
+)
+
+PROCESS_RELATIONS: tuple[str, ...] = ("SPAWN", "TERMINATE", "EXEC_COMMAND_OBSERVED")
+PROCESS_ACCESS_RELATIONS: tuple[str, ...] = ("OPEN_PROCESS", "REMOTE_THREAD_CREATE")
+REGISTRY_RELATIONS: tuple[str, ...] = ("MODIFY_REGISTRY",)
+
+NETWORK_RELATIONS: tuple[str, ...] = (
+    "CONNECT",
+    "CONNECT_ATTEMPT",
+    "NETWORK_CONNECT",
+    "FLOW_ALLOWED",
+    "DNS_QUERY",
+    "DNS_RESOLVE",
+    "HTTP_REQUEST",
+    "HTTP_REQUEST_OBSERVED",
+    "TLS_HANDSHAKE",
+    "TRANSFER_FILE",
+    "CERT_OBSERVED",
+    "CERT_STATUS",
+    "PE_OBSERVED",
+    "SMTP_MESSAGE",
+)
+
+AUTH_RELATIONS: tuple[str, ...] = (
+    "LOGIN",
+    "LOGIN_FAILED",
+    "LOGOUT",
+    "EXPLICIT_CREDENTIAL_USE",
+    "PRIVILEGE_ASSIGNED",
+    "KERBEROS_TGT",
+    "SERVICE_TICKET",
+    "TICKET_RENEW",
+    "AUTH_FAILURE",
+    "CREDENTIAL_VALIDATION",
+    "SESSION_LOCK",
+    "SESSION_UNLOCK",
+)
+
+# 对应系统设计文档 6.1 节关系扩展表：不同行为在 backward / forward 下的合法模板优先顺序
+RELATION_EXPANSION_TABLE: dict[str, dict[str, tuple[str, ...]]] = {
+    "SPAWN": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_SESSION_ACTIVITY, TEMPLATE_FILE_HISTORY),
+        "forward": (TEMPLATE_PROCESS_HISTORY,),
+    },
+    "EXEC_COMMAND_OBSERVED": {
+        "backward": (TEMPLATE_SESSION_ACTIVITY, TEMPLATE_PROCESS_HISTORY),
+        "forward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_SESSION_ACTIVITY),
+    },
+    "CREATE_FILE": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_FLOW_CONTEXT),
+        "forward": (TEMPLATE_FILE_HISTORY, TEMPLATE_PROCESS_HISTORY),
+    },
+    "WRITE_FILE": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_FILE_HISTORY, TEMPLATE_FLOW_CONTEXT),
+        "forward": (TEMPLATE_FILE_HISTORY, TEMPLATE_PROCESS_HISTORY),
+    },
+    "DELETE_FILE": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_FILE_HISTORY),
+        "forward": (TEMPLATE_PROCESS_HISTORY,),
+    },
+    "LOAD_MODULE": {
+        "backward": (TEMPLATE_FILE_HISTORY, TEMPLATE_PROCESS_HISTORY),
+        "forward": (TEMPLATE_PROCESS_HISTORY,),
+    },
+    "READ_FILE": {
+        "backward": (TEMPLATE_FILE_HISTORY, TEMPLATE_PROCESS_HISTORY),
+        "forward": (TEMPLATE_PROCESS_HISTORY,),
+    },
+    "CONNECT": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_SESSION_ACTIVITY, TEMPLATE_FLOW_CONTEXT),
+        "forward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_PROCESS_HISTORY),
+    },
+    "CONNECT_ATTEMPT": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_SESSION_ACTIVITY, TEMPLATE_FLOW_CONTEXT),
+        "forward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_CROSS_HOST_AUTH),
+    },
+    "NETWORK_CONNECT": {
+        "backward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_PROCESS_HISTORY),
+        "forward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_CROSS_HOST_AUTH),
+    },
+    "FLOW_ALLOWED": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_FLOW_CONTEXT),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "DNS_QUERY": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_FLOW_CONTEXT),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "DNS_RESOLVE": {
+        "backward": (TEMPLATE_FLOW_CONTEXT,),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "HTTP_REQUEST": {
+        "backward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_PROCESS_HISTORY),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "HTTP_REQUEST_OBSERVED": {
+        "backward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_CROSS_HOST_AUTH),
+        "forward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_PROCESS_HISTORY),
+    },
+    "TLS_HANDSHAKE": {
+        "backward": (TEMPLATE_FLOW_CONTEXT,),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "TRANSFER_FILE": {
+        "backward": (TEMPLATE_FLOW_CONTEXT,),
+        "forward": (TEMPLATE_FLOW_CONTEXT, TEMPLATE_FILE_HISTORY),
+    },
+    "CERT_OBSERVED": {
+        "backward": (TEMPLATE_FLOW_CONTEXT,),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "CERT_STATUS": {
+        "backward": (TEMPLATE_FLOW_CONTEXT,),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "PE_OBSERVED": {
+        "backward": (TEMPLATE_FLOW_CONTEXT,),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "SMTP_MESSAGE": {
+        "backward": (TEMPLATE_FLOW_CONTEXT,),
+        "forward": (TEMPLATE_FLOW_CONTEXT,),
+    },
+    "LOGIN": {
+        "backward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_FLOW_CONTEXT, TEMPLATE_SESSION_ACTIVITY),
+        "forward": (TEMPLATE_SESSION_ACTIVITY, TEMPLATE_PROCESS_HISTORY),
+    },
+    "LOGIN_FAILED": {
+        "backward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_FLOW_CONTEXT),
+        "forward": (TEMPLATE_CROSS_HOST_AUTH,),
+    },
+    "LOGOUT": {
+        "backward": (TEMPLATE_SESSION_ACTIVITY,),
+        "forward": (),
+    },
+    "EXPLICIT_CREDENTIAL_USE": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_SESSION_ACTIVITY),
+        "forward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_SESSION_ACTIVITY, TEMPLATE_PROCESS_HISTORY),
+    },
+    "PRIVILEGE_ASSIGNED": {
+        "backward": (TEMPLATE_SESSION_ACTIVITY,),
+        "forward": (TEMPLATE_SESSION_ACTIVITY,),
+    },
+    "KERBEROS_TGT": {
+        "backward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_SESSION_ACTIVITY),
+        "forward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_SESSION_ACTIVITY),
+    },
+    "SERVICE_TICKET": {
+        "backward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_SESSION_ACTIVITY),
+        "forward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_SESSION_ACTIVITY),
+    },
+    "TICKET_RENEW": {
+        "backward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_SESSION_ACTIVITY),
+        "forward": (TEMPLATE_CROSS_HOST_AUTH, TEMPLATE_SESSION_ACTIVITY),
+    },
+    "AUTH_FAILURE": {
+        "backward": (TEMPLATE_CROSS_HOST_AUTH,),
+        "forward": (TEMPLATE_CROSS_HOST_AUTH,),
+    },
+    "CREDENTIAL_VALIDATION": {
+        "backward": (TEMPLATE_CROSS_HOST_AUTH,),
+        "forward": (TEMPLATE_CROSS_HOST_AUTH,),
+    },
+    "OPEN_PROCESS": {
+        "backward": (TEMPLATE_PROCESS_ACCESS, TEMPLATE_PROCESS_HISTORY),
+        "forward": (TEMPLATE_PROCESS_ACCESS, TEMPLATE_PROCESS_HISTORY),
+    },
+    "REMOTE_THREAD_CREATE": {
+        "backward": (TEMPLATE_PROCESS_ACCESS, TEMPLATE_PROCESS_HISTORY),
+        "forward": (TEMPLATE_PROCESS_ACCESS, TEMPLATE_PROCESS_HISTORY),
+    },
+    "MODIFY_REGISTRY": {
+        "backward": (TEMPLATE_PROCESS_HISTORY, TEMPLATE_REGISTRY_HISTORY),
+        "forward": (TEMPLATE_REGISTRY_HISTORY, TEMPLATE_PROCESS_HISTORY),
+    },
+    "TERMINATE": {
+        "backward": (TEMPLATE_PROCESS_HISTORY,),
+        "forward": (),
+    },
+}
+
+
+def get_default_templates(relation: str, direction: str) -> tuple[str, ...]:
+    """根据行为关系与检索方向返回合法的默认扩展模板。"""
+    entry = RELATION_EXPANSION_TABLE.get(relation)
+    if entry is not None:
+        return entry.get(direction, (TEMPLATE_NEIGHBORS_FALLBACK,))
+    return (TEMPLATE_NEIGHBORS_FALLBACK,)
+
+
+def is_valid_template(template: str) -> bool:
+    return template in ALL_TEMPLATES
