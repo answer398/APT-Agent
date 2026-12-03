@@ -31,10 +31,17 @@ class RunState(TypedDict, total=False):
     trace_steps_done: int
     max_trace_steps: int
 
-    # 阶段 4 审计轮次与桩状态（阶段 4 未实现前显式标注 STUB）
+    # 阶段 4 审计轮次、反馈去重与独立审计结果
     audit_round: int
     audit_status: str
     audit_summary: dict[str, Any]
+    audit_agent_output: dict[str, Any] | None
+    audit_requery_keys: list[str]
+    audit_reseed_keys: list[str]
+    pending_reseed_requests: list[dict[str, Any]]
+    audit_history: list[dict[str, Any]]
+    audit_attack_steps: list[dict[str, Any]]
+    audit_report_path: str | None
 
     # 预算保护与路由
     remaining_calls: int
@@ -44,5 +51,6 @@ class RunState(TypedDict, total=False):
 
     # 汇总与导出路径
     exported_prediction_path: str | None
+    attack_graph_path: str | None
     stats: dict[str, Any]
     warnings: list[str]

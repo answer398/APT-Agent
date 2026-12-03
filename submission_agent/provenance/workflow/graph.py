@@ -162,6 +162,11 @@ def run_scenario_workflow(
                         "phase": "start",
                         "seed_cursor": {"offset": 0, "batch_index": 0},
                         "audit_round": 0,
+                        "audit_requery_keys": [],
+                        "audit_reseed_keys": [],
+                        "pending_reseed_requests": [],
+                        "audit_history": [],
+                        "audit_attack_steps": [],
                         "remaining_calls": (
                             int(remaining_calls)
                             if remaining_calls is not None

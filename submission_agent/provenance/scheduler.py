@@ -54,27 +54,94 @@ def default_analyze_scenario(
     allocation: BudgetAllocation,
     pass_index: int = 1,
 ) -> ScenarioResult:
-    """阶段 0 基线分析器：校验索引并初始化工作目录，不调用业务 Agent。
+    """完整端到端单场景流水线：阶段 1 建库 → 阶段 2 规则/特征 → 阶段 2—4 LangGraph 工作流与严格导出。"""
+    from submission_agent.provenance.detection.engine import run_rule_detection
+    from submission_agent.provenance.detection.features import compute_edge_features
+    from submission_agent.provenance.storage.builder import build_scenario_db
+    from submission_agent.provenance.workflow.graph import run_scenario_workflow
 
-    阶段 1—4 实现完成后，此处替换为完整的 ingest → seed → trace → audit 流水线。
-    """
-    t0 = time.monotonic()
+    t_total = time.monotonic()
     ctx.work_dir.mkdir(parents=True, exist_ok=True)
-    _ = load_valid_physical_ids(ctx.index_path)
-    ingest_sec = time.monotonic() - t0
+    valid_ids = load_valid_physical_ids(ctx.index_path)
+
+    build_dir = ctx.work_dir / "build"
+    db_path = build_dir / "provenance.sqlite"
+    wf_dir = ctx.work_dir / "workflow"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    run_db_path = wf_dir / "run.sqlite"
+    ckpt_path = wf_dir / "checkpoints.sqlite"
+    work_pred_path = wf_dir / "predict.json"
+
+    stage_seconds = {"ingest": 0.0, "seed": 0.0, "trace": 0.0, "audit": 0.0}
+
+    # 阶段 1 + 阶段 2 确定性规则/特征（首轮建库，二轮直接复用已有事实库）
+    if pass_index == 1 or not db_path.is_file():
+        t_ingest = time.monotonic()
+        build_report = build_scenario_db(
+            ctx.index_path.parent,
+            build_dir,
+            config=ctx.config,
+            enable_fts5=True,
+            run_benchmark=False,
+        )
+        if build_report.status != "PUBLISHED":
+            raise RuntimeError(f"阶段 1 建库未通过校验: {build_report.integrity_errors}")
+        run_rule_detection(
+            db_path,
+            feature_version=ctx.config.detection.feature_version,
+            persist=True,
+        )
+        compute_edge_features(
+            db_path,
+            feature_version=ctx.config.detection.feature_version,
+            weights=ctx.config.detection.weights,
+            rule_frequency_pivot=ctx.config.detection.rule_frequency_pivot,
+            persist=True,
+            top_k_per_relation=0,
+        )
+        stage_seconds["ingest"] = round(time.monotonic() - t_ingest, 3)
+
+    # 阶段 2—4 LangGraph 工作流（内部产出 audit.json、attack_graph.json 与工作目录 predict.json）
+    t_wf = time.monotonic()
+    scenario_run_id = f"{ctx.run_id}_{ctx.name}_p{pass_index}"
+    final_state = run_scenario_workflow(
+        db_path,
+        run_db_path,
+        ckpt_path,
+        model_client=ctx.model_client,
+        run_id=scenario_run_id,
+        config=ctx.config,
+        feature_version=ctx.config.detection.feature_version,
+        scenario_deadline=allocation.deadline_monotonic,
+        scenario_cost_cap=allocation.cost_limit_cny,
+        prediction_output_path=work_pred_path,
+        valid_physical_ids=valid_ids,
+        resume=False,
+    )
+    wf_elapsed = round(time.monotonic() - t_wf, 3)
+    stage_seconds["audit"] = wf_elapsed
+
+    if work_pred_path.is_file():
+        pred_doc = json.loads(work_pred_path.read_text(encoding="utf-8"))
+        prediction = validate_prediction_strict(pred_doc, valid_ids)
+    else:
+        prediction = empty_prediction()
+
+    stop_reason = str(final_state.get("stop_reason") or "COMPLETE")
+    status = "COMPLETE" if stop_reason == "COMPLETE" else "PARTIAL"
     ledger = ctx.budget.get_scenario_ledger(ctx.name)
     return ScenarioResult(
         scenario=ctx.name,
-        prediction=empty_prediction(),
+        prediction=prediction,
         model=FIXED_MODEL_NAME,
-        status="COMPLETE",
-        stop_reason="STAGE0_BASELINE",
-        elapsed_seconds=ingest_sec,
-        stage_seconds={"ingest": ingest_sec, "seed": 0.0, "trace": 0.0, "audit": 0.0},
+        status=status,
+        stop_reason=stop_reason,
+        elapsed_seconds=round(time.monotonic() - t_total, 3),
+        stage_seconds=stage_seconds,
         model_calls=ledger.model_calls,
-        input_tokens=ledger.input_tokens if ledger.usage_complete else None,
-        output_tokens=ledger.output_tokens if ledger.usage_complete else None,
-        reasoning_tokens=ledger.reasoning_tokens if ledger.usage_complete else None,
+        input_tokens=ledger.input_tokens if ledger.usage_complete else (ledger.input_tokens or None),
+        output_tokens=ledger.output_tokens if ledger.usage_complete else (ledger.output_tokens or None),
+        reasoning_tokens=ledger.reasoning_tokens if ledger.usage_complete else (ledger.reasoning_tokens or None),
         usage_complete=ledger.usage_complete,
         estimated_cost_cny=ledger.estimated_cost_cny if not ledger.usage_complete else None,
     )

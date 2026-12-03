@@ -25,6 +25,14 @@ def _make_workflow_mock_client() -> ModelClient:
 
     def _handler(messages: list[dict[str, str]], max_tokens: int, effort: str) -> dict[str, Any]:
         payload = json.loads(messages[-1]["content"])
+        if "deterministic_findings" in payload:
+            return {
+                "verdict": "PARTIAL",
+                "summary": "mock audit accepted verified attack edges",
+                "issues": [],
+                "attack_steps": [],
+                "unresolved_questions": [],
+            }
         if "merge_proposals" in payload:
             return {
                 "judgments": [
@@ -161,8 +169,9 @@ def test_workflow_end_to_end_and_checkpoint_resume(tmp_path: Path) -> None:
         resume=True,
     )
     assert final_state["phase"] == "export_prediction"
-    assert final_state["audit_status"] == "STUB_NOT_IMPLEMENTED"
+    assert final_state["audit_status"] in ("PASS", "PARTIAL", "FAILED")
     assert final_state["audit_round"] == 1
+    assert final_state["stats"]["audit_model_calls"] == 1
     assert pred_out.is_file()
 
     pred_data = json.loads(pred_out.read_text(encoding="utf-8"))

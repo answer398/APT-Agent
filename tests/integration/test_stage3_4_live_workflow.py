@@ -55,7 +55,7 @@ def test_live_glm53_flash_langgraph_workflow_and_resume(tmp_path: Path) -> None:
     assert paused["phase"] == "commit_seeds"
     assert not pred_out.exists()
 
-    # 第二段：断点恢复继续跑 Trace + Audit Stub + Export
+    # 第二段：断点恢复继续跑 Trace + 确定性 Audit Tools + Export（独立 Agent 留待 4.2）
     final_state = run_scenario_workflow(
         fact_db,
         run_db,
@@ -70,7 +70,8 @@ def test_live_glm53_flash_langgraph_workflow_and_resume(tmp_path: Path) -> None:
     )
     print("LIVE_WORKFLOW_STATS:", json.dumps(final_state.get("stats"), ensure_ascii=False))
     assert final_state["phase"] == "export_prediction"
-    assert final_state["audit_status"] == "STUB_NOT_IMPLEMENTED"
+    assert final_state["audit_status"] in ("PASS", "PARTIAL", "FAILED")
+    assert final_state["stats"]["audit_model_calls"] >= 1
     assert pred_out.is_file()
 
     pred = json.loads(pred_out.read_text(encoding="utf-8"))

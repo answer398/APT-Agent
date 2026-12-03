@@ -120,10 +120,18 @@ CREATE TABLE IF NOT EXISTS audit_issues (
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     graph_id INTEGER REFERENCES attack_graphs(graph_id),
     audit_round INTEGER NOT NULL DEFAULT 1,
+    rule_id TEXT NOT NULL DEFAULT '',
     severity TEXT NOT NULL,
     action TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'OPEN',
     reason TEXT NOT NULL,
+    edge_ids_json TEXT NOT NULL DEFAULT '[]',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    entity_ids_json TEXT NOT NULL DEFAULT '[]',
+    link_ids_json TEXT NOT NULL DEFAULT '[]',
+    facts_json TEXT NOT NULL DEFAULT '{}',
+    hard_error INTEGER NOT NULL DEFAULT 0,
+    blocks_export INTEGER NOT NULL DEFAULT 0,
     query_plan_json TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL
 );
@@ -155,6 +163,8 @@ CREATE INDEX IF NOT EXISTS idx_trace_tasks_queue
     ON trace_tasks(run_id, status, priority DESC, task_id);
 CREATE INDEX IF NOT EXISTS idx_seeds_verdict
     ON seeds(run_id, verdict, priority DESC, edge_id);
+CREATE INDEX IF NOT EXISTS idx_audit_issues_run_round
+    ON audit_issues(run_id, audit_round, issue_id);
 """
 
 
@@ -222,6 +232,24 @@ class RunStore:
             if col_name not in cols:
                 self._conn.execute(f"ALTER TABLE attack_graphs ADD COLUMN {col_name} {col_def};")
 
+        audit_cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(audit_issues);").fetchall()
+        }
+        audit_additions = [
+            ("rule_id", "TEXT NOT NULL DEFAULT ''"),
+            ("edge_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("evidence_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("entity_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("link_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("facts_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("hard_error", "INTEGER NOT NULL DEFAULT 0"),
+            ("blocks_export", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in audit_additions:
+            if col_name not in audit_cols:
+                self._conn.execute(f"ALTER TABLE audit_issues ADD COLUMN {col_name} {col_def};")
+
     def close(self) -> None:
         self._conn.close()
 
@@ -279,6 +307,14 @@ class RunStore:
                     "UPDATE runs SET status = ?, stop_reason = ?, updated_at = ? WHERE run_id = ?;",
                     (status, stop_reason, now, run_id),
                 )
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?;", (run_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["budget"] = _jload(result.pop("budget_json", "{}"))
+        return result
 
     def record_tool_call(
         self,
@@ -590,6 +626,218 @@ class RunStore:
             (run_id, operation_key),
         ).fetchone()
         return int(row["decision_id"]) if row is not None else None
+
+    def replace_audit_findings(
+        self,
+        *,
+        run_id: str,
+        audit_round: int,
+        findings: list[dict[str, Any]],
+    ) -> None:
+        """幂等替换同一确定性审计轮的发现，不影响其他审计轮次。"""
+        now = time.time()
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM audit_issues WHERE run_id = ? AND audit_round = ?;",
+                (run_id, int(audit_round)),
+            )
+            self._conn.executemany(
+                "INSERT INTO audit_issues "
+                "(run_id, graph_id, audit_round, rule_id, severity, action, status, reason, "
+                " edge_ids_json, evidence_ids_json, entity_ids_json, link_ids_json, facts_json, "
+                " hard_error, blocks_export, query_plan_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                [
+                    (
+                        run_id,
+                        f.get("graph_id"),
+                        int(audit_round),
+                        str(f["rule_id"]),
+                        str(f["severity"]),
+                        str(f["action"]),
+                        str(f["reason"]),
+                        _jdump(f.get("edge_ids") or []),
+                        _jdump(f.get("evidence_ids") or []),
+                        _jdump(f.get("entity_ids") or []),
+                        _jdump(f.get("link_ids") or []),
+                        _jdump(f.get("facts") or {}),
+                        1 if f.get("hard_error") else 0,
+                        1 if f.get("blocks_export") else 0,
+                        _jdump(f.get("query") or {}),
+                        now,
+                    )
+                    for f in findings
+                ],
+            )
+
+    def list_audit_issues(
+        self,
+        run_id: str,
+        *,
+        audit_round: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["run_id = ?"]
+        params: list[Any] = [run_id]
+        if audit_round is not None:
+            clauses.append("audit_round = ?")
+            params.append(int(audit_round))
+        rows = self._conn.execute(
+            f"SELECT * FROM audit_issues WHERE {' AND '.join(clauses)} ORDER BY issue_id;",
+            params,
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            for source, target in (
+                ("edge_ids_json", "edge_ids"),
+                ("evidence_ids_json", "evidence_ids"),
+                ("entity_ids_json", "entity_ids"),
+                ("link_ids_json", "link_ids"),
+                ("facts_json", "facts"),
+                ("query_plan_json", "query"),
+            ):
+                item[target] = _jload(item.pop(source, "[]" if source.endswith("ids_json") else "{}"))
+            item["hard_error"] = bool(item["hard_error"])
+            item["blocks_export"] = bool(item["blocks_export"])
+            result.append(item)
+        return result
+
+    def apply_audit_member_role(
+        self,
+        *,
+        run_id: str,
+        graph_id: int,
+        edge_id: int,
+        new_role: str,
+        reason: str,
+        decision_id: int | None = None,
+    ) -> dict[str, Any]:
+        """受控审计接口：显式更新图成员角色（支持 ATTACK -> CONTEXT / REJECT），不修改事实库。"""
+        if new_role not in ("ATTACK", "CONTEXT", "DEFER", "REJECT"):
+            raise ValueError(f"非法图成员角色: {new_role!r}")
+        now = time.time()
+        canon_gid = self.resolve_canonical_graph_id(graph_id)
+        with self._conn:
+            g_row = self._conn.execute(
+                "SELECT run_id FROM attack_graphs WHERE graph_id = ?;",
+                (canon_gid,),
+            ).fetchone()
+            if g_row is None or str(g_row["run_id"]) != run_id:
+                raise ValueError(f"graph_id={canon_gid} 不属于 run_id={run_id}")
+            prev = self._conn.execute(
+                "SELECT role, confidence FROM graph_members WHERE graph_id = ? AND edge_id = ?;",
+                (canon_gid, int(edge_id)),
+            ).fetchone()
+            if prev is None:
+                return {"changed": False, "previous_role": None, "new_role": new_role}
+            prev_role = str(prev["role"])
+            if prev_role == new_role:
+                return {"changed": False, "previous_role": prev_role, "new_role": new_role}
+            self._conn.execute(
+                "UPDATE graph_members SET role = ?, decision_id = COALESCE(?, decision_id), reason = ? "
+                "WHERE graph_id = ? AND edge_id = ?;",
+                (new_role, decision_id, reason, canon_gid, int(edge_id)),
+            )
+            self._conn.execute(
+                "UPDATE attack_graphs SET updated_at = ? WHERE graph_id = ?;",
+                (now, canon_gid),
+            )
+            return {"changed": True, "previous_role": prev_role, "new_role": new_role}
+
+    def reactivate_graph_for_requery(self, *, run_id: str, graph_id: int) -> bool:
+        """审计补充新 REQUERY 任务后，将 QUIESCENT/BUDGET_EXHAUSTED 子图重新激活以便继续追踪。"""
+        now = time.time()
+        canon_gid = self.resolve_canonical_graph_id(graph_id)
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE attack_graphs SET status = 'ACTIVE', stop_reason = NULL, "
+                "stagnation_rounds = 0, updated_at = ? "
+                "WHERE run_id = ? AND graph_id = ? AND status != 'MERGED';",
+                (now, run_id, canon_gid),
+            )
+            return cur.rowcount > 0
+
+    def append_audit_issues(
+        self,
+        *,
+        run_id: str,
+        audit_round: int,
+        issues: list[dict[str, Any]],
+    ) -> int:
+        """追加 Audit Agent 产出的结构化问题与处理状态（不覆盖工具硬检查记录）。"""
+        if not issues:
+            return 0
+        now = time.time()
+        with self._conn:
+            self._conn.executemany(
+                "INSERT INTO audit_issues "
+                "(run_id, graph_id, audit_round, rule_id, severity, action, status, reason, "
+                " edge_ids_json, evidence_ids_json, entity_ids_json, link_ids_json, facts_json, "
+                " hard_error, blocks_export, query_plan_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                [
+                    (
+                        run_id,
+                        item.get("graph_id"),
+                        int(audit_round),
+                        str(item.get("rule_id") or item.get("type") or "AGENT_AUDIT"),
+                        str(item.get("severity") or "MEDIUM"),
+                        str(item.get("action") or "MARK_UNRESOLVED"),
+                        str(item.get("status") or "OPEN"),
+                        str(item.get("reason") or ""),
+                        _jdump(item.get("edge_ids") or []),
+                        _jdump(item.get("evidence_ids") or []),
+                        _jdump(item.get("entity_ids") or []),
+                        _jdump(item.get("link_ids") or []),
+                        _jdump(item.get("facts") or {}),
+                        1 if item.get("hard_error") else 0,
+                        1 if item.get("blocks_export") else 0,
+                        _jdump(item.get("query") or {}),
+                        now,
+                    )
+                    for item in issues
+                ],
+            )
+        return len(issues)
+
+    def replace_selected_evidence(
+        self,
+        *,
+        run_id: str,
+        entries: list[dict[str, Any]],
+    ) -> int:
+        """幂等替换某次运行的最终导出证据选择记录（含 TA 与 physical_id_set 独立条目）。"""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM selected_evidence WHERE run_id = ?;",
+                (run_id,),
+            )
+            if not entries:
+                return 0
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO selected_evidence "
+                "(run_id, physical_id, step_id, tactic, support_edge_id, reason) "
+                "VALUES (?, ?, ?, ?, ?, ?);",
+                [
+                    (
+                        run_id,
+                        str(item["physical_id"]),
+                        str(item.get("step_id") or ""),
+                        str(item.get("tactic") or ""),
+                        int(item["support_edge_id"]) if item.get("support_edge_id") is not None else None,
+                        str(item.get("reason") or ""),
+                    )
+                    for item in entries
+                ],
+            )
+        return len(entries)
+
+    def list_selected_evidence(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM selected_evidence WHERE run_id = ? ORDER BY tactic, physical_id;",
+            (run_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def recover_interrupted_tasks(self, run_id: str) -> dict[str, int]:
         """崩溃恢复：已幂等提交 decision 的 RUNNING 任务标 DONE，未提交的重置为 PENDING。"""

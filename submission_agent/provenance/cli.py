@@ -138,11 +138,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--mock-model", action="store_true", help="使用本地 Mock 模型（不调用真实网关）")
     p_trace.add_argument("--output", type=Path, default=None, help="Trace 运行摘要 JSON 输出路径")
 
+    p_audit = sub.add_parser("audit-tools", help="阶段 4.1：确定性攻击图审计与原文证据硬校验")
+    p_audit.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_audit.add_argument("--run-db", type=Path, required=True, help="已有图状态的 run.sqlite 路径")
+    p_audit.add_argument("--run-id", type=str, required=True, help="对应的 run_id")
+    p_audit.add_argument("--feature-version", type=str, default="v1", help="候选覆盖检查的特征版本")
+    p_audit.add_argument("--audit-round", type=int, default=1, help="确定性审计轮次（同轮幂等替换）")
+    p_audit.add_argument("--index", type=Path, default=None, help="可选 Label_Index.json，用于严格索引归属和位置校验")
+    p_audit.add_argument("--stop-reason", type=str, default=None, help="可选运行停止原因（预算/模型降级等）")
+    p_audit.add_argument("--no-persist", action="store_true", help="不写入 audit_issues，只输出报告")
+    p_audit.add_argument("--output", type=Path, default=None, help="完整内部审计报告 JSON 输出路径")
+
+    p_audit_agent = sub.add_parser("audit", help="阶段 4.2：运行确定性审计 + 独立 Audit Agent 核验并输出 audit.json")
+    p_audit_agent.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_audit_agent.add_argument("--run-db", type=Path, required=True, help="已有图状态的 run.sqlite 路径")
+    p_audit_agent.add_argument("--run-id", type=str, required=True, help="对应的 run_id")
+    p_audit_agent.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_audit_agent.add_argument("--audit-round", type=int, default=1, help="审计轮次")
+    p_audit_agent.add_argument("--index", type=Path, default=None, help="可选 Label_Index.json，用于索引归属校验")
+    p_audit_agent.add_argument("--mock-model", action="store_true", help="使用本地 Mock 模型（不调用真实网关）")
+    p_audit_agent.add_argument("--output", type=Path, default=None, help="audit.json 输出路径")
+
+    p_export = sub.add_parser("export", help="阶段 4.3：组织内部攻击故事线并导出严格两字段 predict.json")
+    p_export.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_export.add_argument("--run-db", type=Path, required=True, help="已有审计结果的 run.sqlite 路径")
+    p_export.add_argument("--run-id", type=str, required=True, help="对应的 run_id")
+    p_export.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_export.add_argument("--index", type=Path, default=None, help="可选 Label_Index.json，用于严格成员与位置校验")
+    p_export.add_argument("--audit-json", type=Path, default=None, help="可选阶段 4.2 audit.json，读取独立攻击步骤")
+    p_export.add_argument("--output-prediction", type=Path, required=True, help="正式两字段 predict.json 输出路径")
+    p_export.add_argument("--output-attack-graph", type=Path, default=None, help="内部 attack_graph.json 输出路径")
+
     p_wf = sub.add_parser("workflow", help="阶段 3.4：运行或恢复 LangGraph 阶段 2—4 端到端工作流")
     p_wf.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
     p_wf.add_argument("--work-dir", type=Path, default=None, help="运行库与 checkpoint 输出目录（默认 <build目录>/workflow）")
     p_wf.add_argument("--run-id", type=str, required=True, help="运行与 LangGraph thread_id")
     p_wf.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_wf.add_argument("--index", type=Path, default=None, help="可选 Label_Index.json，用于严格索引归属校验")
     p_wf.add_argument("--max-seed-candidates", type=int, default=16, help="首轮送入 Seed Agent 的最大候选数")
     p_wf.add_argument("--max-trace-steps", type=int, default=12, help="溯源最多执行的任务步数")
     p_wf.add_argument("--max-calls", type=int, default=None, help="单场景模型调用保护上限")
@@ -362,6 +394,129 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))
         return 0 if summary.stop_reason in ("COMPLETE", "MAX_STEPS_REACHED") else 1
 
+    if args.command == "audit-tools":
+        from submission_agent.provenance.audit.deterministic import (
+            DeterministicAuditor,
+            write_audit_report_atomic,
+        )
+        from submission_agent.provenance.storage.repository import ProvenanceRepository
+        from submission_agent.provenance.storage.run_store import RunStore
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        valid_ids: set[str] | None = None
+        locations: dict[str, tuple[str, int]] | None = None
+        if args.index is not None:
+            raw_index = json.loads(args.index.read_text(encoding="utf-8"))
+            if not isinstance(raw_index, dict):
+                raise ValueError("Label_Index.json 必须为 physical_id 键的字典")
+            valid_ids = set(raw_index)
+            locations = {}
+            for physical_id, entry in raw_index.items():
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Label_Index 条目格式错误: {physical_id!r}")
+                locations[physical_id] = (str(entry["filepath"]), int(entry["linenumber"]))
+
+        cfg = load_config()
+        with ProvenanceRepository(db_path, busy_timeout_ms=cfg.storage.busy_timeout_ms) as repo:
+            with RunStore(args.run_db, busy_timeout_ms=cfg.storage.busy_timeout_ms) as store:
+                auditor = DeterministicAuditor(
+                    repo,
+                    store,
+                    run_id=args.run_id,
+                    config=cfg.audit,
+                    feature_version=args.feature_version,
+                    valid_physical_ids=valid_ids,
+                    index_locations=locations,
+                )
+                report = auditor.audit(
+                    audit_round=args.audit_round,
+                    stop_reason=args.stop_reason,
+                    persist=not args.no_persist,
+                )
+        if args.output is not None:
+            write_audit_report_atomic(args.output, report)
+        print(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "audit":
+        from submission_agent.provenance.agents.audit import run_audit_stage
+        from submission_agent.provenance.agents.model_client import ModelClient
+        from submission_agent.provenance.budget import BudgetManager
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        valid_ids = None
+        if args.index is not None:
+            raw_index = json.loads(args.index.read_text(encoding="utf-8"))
+            if not isinstance(raw_index, dict):
+                raise ValueError("Label_Index.json 必须为 physical_id 键的字典")
+            valid_ids = set(raw_index)
+
+        cfg = load_config()
+        budget = BudgetManager(cfg.budget, cfg.model)
+        client = ModelClient.from_env(cfg.model, budget, use_mock=args.mock_model)
+        _, record, _ = run_audit_stage(
+            db_path,
+            args.run_db,
+            model_client=client,
+            run_id=args.run_id,
+            config=cfg,
+            feature_version=args.feature_version,
+            audit_round=args.audit_round,
+            valid_physical_ids=valid_ids,
+            output_path=args.output,
+        )
+        print(json.dumps(record.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "export":
+        from submission_agent.provenance.audit.exporter import run_export_stage
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        valid_ids = None
+        locations = None
+        if args.index is not None:
+            raw_index = json.loads(args.index.read_text(encoding="utf-8"))
+            if not isinstance(raw_index, dict):
+                raise ValueError("Label_Index.json 必须为 physical_id 键的字典")
+            valid_ids = set(raw_index)
+            locations = {
+                pid: (str(entry["filepath"]), int(entry["linenumber"]))
+                for pid, entry in raw_index.items()
+                if isinstance(entry, dict)
+            }
+
+        audit_steps: list[dict[str, Any]] = []
+        audit_round = 1
+        audit_status: str | None = None
+        stop_reason = "COMPLETE"
+        if args.audit_json is not None and args.audit_json.is_file():
+            audit_doc = json.loads(args.audit_json.read_text(encoding="utf-8"))
+            if isinstance(audit_doc, dict):
+                audit_steps = list(audit_doc.get("attack_steps") or [])
+                audit_round = int(audit_doc.get("audit_round") or 1)
+                audit_status = str(audit_doc.get("status") or "PARTIAL")
+                stop_reason = str(audit_doc.get("stop_reason") or "COMPLETE")
+
+        cfg = load_config()
+        bundle = run_export_stage(
+            db_path,
+            args.run_db,
+            run_id=args.run_id,
+            feature_version=args.feature_version,
+            export_config=cfg.export,
+            valid_physical_ids=valid_ids,
+            index_locations=locations,
+            audit_attack_steps=audit_steps,
+            audit_round=audit_round,
+            audit_status=audit_status,
+            stop_reason=stop_reason,
+            prediction_output_path=args.output_prediction,
+            attack_graph_output_path=args.output_attack_graph,
+            busy_timeout_ms=cfg.storage.busy_timeout_ms,
+        )
+        print(json.dumps(bundle.attack_graph.prediction_summary, ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "workflow":
         from submission_agent.provenance.agents.model_client import ModelClient
         from submission_agent.provenance.budget import BudgetManager
@@ -372,6 +527,13 @@ def main(argv: list[str] | None = None) -> int:
         work_dir.mkdir(parents=True, exist_ok=True)
         run_db_path = work_dir / "run.sqlite"
         ckpt_path = work_dir / "checkpoints.sqlite"
+
+        valid_ids = None
+        if args.index is not None:
+            raw_index = json.loads(args.index.read_text(encoding="utf-8"))
+            if not isinstance(raw_index, dict):
+                raise ValueError("Label_Index.json 必须为 physical_id 键的字典")
+            valid_ids = set(raw_index)
 
         cfg = load_config()
         budget = BudgetManager(cfg.budget, cfg.model)
@@ -388,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
             max_trace_steps=args.max_trace_steps,
             remaining_calls=args.max_calls,
             prediction_output_path=args.output_prediction,
+            valid_physical_ids=valid_ids,
             resume=args.resume,
         )
         print(json.dumps(final_state, ensure_ascii=False, indent=2))

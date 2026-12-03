@@ -88,6 +88,18 @@ class TraceConfig(BaseModel):
 class AuditConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     max_feedback_rounds: int = Field(default=2, ge=0, le=10)
+    raw_max_bytes: int = Field(default=4 * 1024 * 1024, ge=1024, le=16 * 1024 * 1024)
+    max_evidence_per_edge: int = Field(default=1000, ge=1, le=100000)
+    max_coverage_candidates: int = Field(default=5000, ge=1, le=100000)
+
+
+class ExportConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ta_evidence_limit: int = Field(default=3, ge=1, le=3)
+    min_ta_step_confidence: Literal["LOW", "MEDIUM", "HIGH"] = "MEDIUM"
+    max_physical_ids_per_edge: int = Field(default=5, ge=1, le=100)
+    include_corroborating_evidence: bool = True
+    corroborating_max_per_edge: int = Field(default=2, ge=0, le=20)
 
 
 class BudgetConfig(BaseModel):
@@ -135,6 +147,7 @@ class AppConfig(BaseModel):
     seed: SeedConfig = Field(default_factory=SeedConfig)
     trace: TraceConfig = Field(default_factory=TraceConfig)
     audit: AuditConfig = Field(default_factory=AuditConfig)
+    export: ExportConfig = Field(default_factory=ExportConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
 

@@ -758,6 +758,22 @@ class ProvenanceRepository:
         ]
         return {"items": items, "truncated": truncated}
 
+    def list_rule_hit_edge_ids(
+        self,
+        *,
+        feature_version: str = "v1",
+        min_severity: int = 70,
+        limit: int = 5000,
+    ) -> tuple[list[int], bool]:
+        """有界列出达到严重度门槛的候选边，供审计检查候选覆盖缺口。"""
+        lim = max(1, int(limit))
+        rows = self._conn.execute(
+            "SELECT DISTINCT edge_id FROM rule_hits "
+            "WHERE feature_version = ? AND severity >= ? ORDER BY edge_id LIMIT ?;",
+            (feature_version, int(min_severity), lim + 1),
+        ).fetchall()
+        return [int(r["edge_id"]) for r in rows[:lim]], len(rows) > lim
+
     def get_edge_features(
         self,
         *,

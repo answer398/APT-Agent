@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -9,14 +10,13 @@ from typing import Any
 from submission_agent.provenance.agents.model_client import MockModelBackend, ModelClient
 from submission_agent.provenance.agents.trace import run_trace_stage
 from submission_agent.provenance.budget import BudgetManager
-from submission_agent.provenance.config import AppConfig, FIXED_MODEL_NAME
+from submission_agent.provenance.config import FIXED_MODEL_NAME, AppConfig
 from submission_agent.provenance.storage.db import (
     create_secondary_indexes,
     init_schema,
     open_writer_connection,
     verify_and_finalize_db,
 )
-from submission_agent.provenance.storage.repository import ProvenanceRepository
 from submission_agent.provenance.storage.run_store import RunStore
 
 SEC = 1_000_000
@@ -73,8 +73,8 @@ def _build_blind_multi_branch_db(db_path: Path) -> dict[str, int]:
         pid = f"pr-x99-{eid:04d}"
         conn.execute(
             "INSERT INTO raw_evidence(physical_id, filepath, record_index, source, observed_us, raw_text, raw_hash, parse_status) "
-            "VALUES (?, 'data/srv-unknown-7/ecar.json', ?, 'ECAR', ?, '{}', 'h', 'OK');",
-            (pid, idx, ts),
+            "VALUES (?, 'data/srv-unknown-7/ecar.json', ?, 'ECAR', ?, '{}', ?, 'OK');",
+            (pid, idx, ts, hashlib.sha256(b"{}").hexdigest()),
         )
         conn.execute(
             "INSERT INTO edges(edge_id, relation, subject_id, object_id, start_us, end_us, observed_min_us, observed_max_us, "

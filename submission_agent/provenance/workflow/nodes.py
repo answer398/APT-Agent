@@ -2,23 +2,32 @@
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from submission_agent.provenance.agents.audit import AuditAgent, AuditApplyResult, AuditRunRecord
 from submission_agent.provenance.agents.model_client import ModelClient
 from submission_agent.provenance.agents.seed import SeedAgent, SeedRunSummary
 from submission_agent.provenance.agents.trace import (
+    _VERDICT_TO_ROLE,
     TraceAgent,
     TraceRunSummary,
     TraceStepOutput,
-    _VERDICT_TO_ROLE,
 )
-from submission_agent.provenance.config import AppConfig, FIXED_MODEL_NAME
+from submission_agent.provenance.audit.deterministic import (
+    DeterministicAuditor,
+    write_audit_report_atomic,
+)
+from submission_agent.provenance.audit.exporter import (
+    StorylineExporter,
+    write_json_atomic,
+    write_prediction_snapshot_safe,
+)
+from submission_agent.provenance.audit.models import AuditReport
+from submission_agent.provenance.config import FIXED_MODEL_NAME, AppConfig
 from submission_agent.provenance.detection.ranking import SeedCandidate, rank_seed_candidates
-from submission_agent.provenance.models import Prediction
 from submission_agent.provenance.storage.repository import ProvenanceRepository
 from submission_agent.provenance.storage.run_store import RunStore
 from submission_agent.provenance.tracing.models import RetrievalResponse
@@ -55,8 +64,37 @@ class WorkflowRuntime:
     last_retrieval: RetrievalResponse | None = None
     seed_summary: SeedRunSummary | None = None
     trace_summary: TraceRunSummary | None = None
+    last_audit_report: AuditReport | None = None
+    last_audit_record: AuditRunRecord | None = None
+    last_audit_apply: AuditApplyResult | None = None
     _seed_agent: SeedAgent | None = None
     _trace_agent: TraceAgent | None = None
+    _auditor: DeterministicAuditor | None = None
+    _audit_agent: AuditAgent | None = None
+
+    def get_auditor(self) -> DeterministicAuditor:
+        if self._auditor is None:
+            self._auditor = DeterministicAuditor(
+                self.repo,
+                self.run_store,
+                run_id=self.run_id,
+                config=self.config.audit,
+                feature_version=self.feature_version,
+                valid_physical_ids=self.valid_physical_ids,
+            )
+        return self._auditor
+
+    def get_audit_agent(self) -> AuditAgent:
+        if self._audit_agent is None:
+            self._audit_agent = AuditAgent(
+                repo=self.repo,
+                run_store=self.run_store,
+                model_client=self.model_client,
+                config=self.config,
+                run_id=self.run_id,
+                feature_version=self.feature_version,
+            )
+        return self._audit_agent
 
     def get_seed_agent(self) -> SeedAgent:
         if self._seed_agent is None:
@@ -95,6 +133,33 @@ class WorkflowRuntime:
             self.seed_candidates_cache = cands[: self.max_seed_candidates]
             self.seed_cand_by_id = {c.edge_id: c for c in self.seed_candidates_cache}
         return self.seed_candidates_cache
+
+    def fetch_reseed_candidates(
+        self,
+        reseed_req: dict[str, Any],
+        *,
+        exclude_edge_ids: set[int],
+        limit: int,
+    ) -> list[SeedCandidate]:
+        """按审计提出的定向条件拉取未研判的新候选，不覆盖初始排名记录。"""
+        pool = str(reseed_req.get("pool") or "ALL").upper()
+        filters = dict(reseed_req.get("filters") or {})
+        merged, by_pool, _ = rank_seed_candidates(
+            self.db_path,
+            feature_version=self.feature_version,
+            detection_config=self.config.detection,
+            filters=filters or None,
+        )
+        source_list = by_pool.get(pool, merged) if pool != "ALL" else merged
+        picked: list[SeedCandidate] = []
+        for c in source_list:
+            if c.edge_id in exclude_edge_ids:
+                continue
+            self.seed_cand_by_id[c.edge_id] = c
+            picked.append(c)
+            if len(picked) >= limit:
+                break
+        return picked
 
     def ensure_summaries(self) -> tuple[SeedRunSummary, TraceRunSummary]:
         meta = self.repo.meta
@@ -155,6 +220,11 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             "phase": "init",
             "seed_cursor": state.get("seed_cursor") or {"offset": 0, "batch_index": 0},
             "audit_round": int(state.get("audit_round") or 0),
+            "audit_requery_keys": list(state.get("audit_requery_keys") or []),
+            "audit_reseed_keys": list(state.get("audit_reseed_keys") or []),
+            "pending_reseed_requests": list(state.get("pending_reseed_requests") or []),
+            "audit_history": list(state.get("audit_history") or []),
+            "audit_attack_steps": list(state.get("audit_attack_steps") or []),
             "remaining_calls": int(remaining),
             "trace_steps_done": int(state.get("trace_steps_done") or 0),
             "max_trace_steps": int(state.get("max_trace_steps") or rt.max_trace_steps),
@@ -167,6 +237,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         cursor = dict(state.get("seed_cursor") or {"offset": 0, "batch_index": 0})
         offset = int(cursor.get("offset", 0))
         remaining = int(state.get("remaining_calls", 0))
+        pending_reseeds = list(state.get("pending_reseed_requests") or [])
 
         # 预算或时间不足时不再取新种子，直接转入 trace 或 audit
         if rt.deadline_exceeded() or remaining <= 0:
@@ -174,22 +245,56 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             return {
                 "phase": "seed_fetch",
                 "current_seed_batch_ids": [],
+                "pending_reseed_requests": [],
                 "stop_reason": "BUDGET_EXHAUSTED" if remaining <= 0 else "DEADLINE_REACHED",
                 "next_route": "audit" if (rt.deadline_exceeded() or remaining <= 0 or not has_tasks) else "trace",
             }
 
         batch_size = rt.config.seed.batch_size
+
+        # 优先消费审计提出的定向 RESEED 条件（排除已研判过的边，避免重复提交模型）
+        if pending_reseeds:
+            already_seeded = {int(s["edge_id"]) for s in rt.run_store.list_seeds(rt.run_id)}
+            while pending_reseeds:
+                req = pending_reseeds.pop(0)
+                reseed_batch = rt.fetch_reseed_candidates(
+                    req,
+                    exclude_edge_ids=already_seeded,
+                    limit=batch_size,
+                )
+                if reseed_batch:
+                    cursor["from_reseed"] = True
+                    return {
+                        "phase": "seed_fetch",
+                        "seed_cursor": cursor,
+                        "pending_reseed_requests": pending_reseeds,
+                        "current_seed_batch_ids": [c.edge_id for c in reseed_batch],
+                        "seed_batch_output": None,
+                        "next_route": "seed",
+                    }
+            # 所有定向 RESEED 条件均无新增未研判候选
+            has_tasks = bool(rt.run_store.list_trace_tasks(rt.run_id, status="PENDING"))
+            return {
+                "phase": "seed_fetch",
+                "pending_reseed_requests": [],
+                "current_seed_batch_ids": [],
+                "next_route": "trace" if has_tasks else "audit",
+            }
+
+        cursor["from_reseed"] = False
         batch = candidates[offset : offset + batch_size]
         if not batch:
             has_tasks = bool(rt.run_store.list_trace_tasks(rt.run_id, status="PENDING"))
             return {
                 "phase": "seed_fetch",
+                "seed_cursor": cursor,
                 "current_seed_batch_ids": [],
                 "next_route": "trace" if has_tasks else "audit",
             }
 
         return {
             "phase": "seed_fetch",
+            "seed_cursor": cursor,
             "current_seed_batch_ids": [c.edge_id for c in batch],
             "seed_batch_output": None,
             "next_route": "seed",
@@ -264,14 +369,16 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
     def commit_seeds(state: RunState) -> dict[str, Any]:
         batch_ids = list(state.get("current_seed_batch_ids") or [])
         cursor = dict(state.get("seed_cursor") or {"offset": 0, "batch_index": 0})
-        offset = int(cursor.get("offset", 0)) + len(batch_ids)
+        from_reseed = bool(cursor.get("from_reseed", False))
+        offset = int(cursor.get("offset", 0)) + (0 if from_reseed else len(batch_ids))
         batch_index = int(cursor.get("batch_index", 0)) + (1 if batch_ids else 0)
-        new_cursor = {"offset": offset, "batch_index": batch_index}
+        new_cursor = {"offset": offset, "batch_index": batch_index, "from_reseed": False}
 
         out = dict(state.get("seed_batch_output") or {})
         stop_err = out.get("stop_err")
         remaining = int(state.get("remaining_calls", 0))
         candidates = rt.ensure_seed_candidates()
+        pending_reseeds = list(state.get("pending_reseed_requests") or [])
 
         warnings = list(state.get("warnings") or [])
         if stop_err:
@@ -289,7 +396,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
                 "next_route": "audit" if (rt.deadline_exceeded() or remaining <= 0 or not has_tasks) else "trace",
             }
 
-        if offset < len(candidates):
+        if pending_reseeds or (not from_reseed and offset < len(candidates)):
             return {
                 "phase": "commit_seeds",
                 "seed_cursor": new_cursor,
@@ -600,102 +707,239 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         }
 
     def audit_tools(state: RunState) -> dict[str, Any]:
-        """阶段 4 确定性审计工具桩（阶段 4.1 替换；不假装已完成完整独立审计）。"""
-        graphs = rt.run_store.list_graphs(rt.run_id)
-        active_graphs = [g for g in graphs if g["status"] != "MERGED"]
-        attack_edges = 0
-        total_links = 0
-        for g in active_graphs:
-            gid = int(g["graph_id"])
-            attack_edges += len(rt.run_store.list_graph_members(gid, roles=["ATTACK"]))
-            total_links += len(rt.run_store.list_causal_links(gid))
-        pending_tasks = len(rt.run_store.list_trace_tasks(rt.run_id, status="PENDING"))
+        """阶段 4.1：确定性审计并持久化发现，供后续独立 Audit Agent 与导出白名单使用。"""
+        next_round = int(state.get("audit_round") or 0) + 1
+        report = rt.get_auditor().audit(
+            audit_round=next_round,
+            stop_reason=state.get("stop_reason"),
+            persist=True,
+        )
+        rt.last_audit_report = report
+        report_path = rt.run_store.db_path.parent / "audit_tools.json"
+        write_audit_report_atomic(report_path, report)
+        summary = report.to_summary()
+        summary["report_path"] = str(report_path)
         return {
             "phase": "audit_tools",
-            "audit_status": "STUB_NOT_IMPLEMENTED",
-            "audit_summary": {
-                "stub": True,
-                "note": "阶段 4 独立审计尚未实现，此处仅收集确定性图统计",
-                "graphs_total": len(active_graphs),
-                "attack_edges_total": attack_edges,
-                "causal_links_total": total_links,
-                "pending_trace_tasks": pending_tasks,
-            },
+            "audit_status": f"TOOLS_{report.status}",
+            "audit_summary": summary,
         }
 
     def audit_agent(state: RunState) -> dict[str, Any]:
-        """阶段 4 Audit Agent 固定桩（阶段 4.2 替换，不调用模型）。"""
-        return {"phase": "audit_agent"}
+        """阶段 4.2：独立 Audit Agent 核验与受控应用（独立上下文，不继承 Trace 自由文本）。"""
+        next_round = int(state.get("audit_round") or 0) + 1
+        det_report = rt.last_audit_report
+        if det_report is None or det_report.audit_round != next_round:
+            det_report = rt.get_auditor().audit(
+                audit_round=next_round,
+                stop_reason=state.get("stop_reason"),
+                persist=False,
+            )
+            rt.last_audit_report = det_report
+
+        remaining = int(state.get("remaining_calls", 0))
+        seen_requery = set(state.get("audit_requery_keys") or [])
+        seen_reseed = set(state.get("audit_reseed_keys") or [])
+        audit_json_path = rt.run_store.db_path.parent / "audit.json"
+
+        record, apply_res = rt.get_audit_agent().run_audit_round(
+            det_report=det_report,
+            remaining_calls=remaining,
+            seen_requery_keys=seen_requery,
+            seen_reseed_keys=seen_reseed,
+            scenario_deadline=rt.scenario_deadline,
+            scenario_cost_cap=rt.scenario_cost_cap,
+            output_path=audit_json_path,
+        )
+        rt.last_audit_record = record
+        rt.last_audit_apply = apply_res
+
+        new_remaining = max(0, remaining - record.model_calls)
+        prev_stats = dict(state.get("stats") or {})
+        updated_stats = {
+            **prev_stats,
+            "audit_model_calls": int(prev_stats.get("audit_model_calls", 0)) + record.model_calls,
+            "prompt_tokens": int(prev_stats.get("prompt_tokens", 0)) + record.prompt_tokens,
+            "completion_tokens": int(prev_stats.get("completion_tokens", 0)) + record.completion_tokens,
+            "reasoning_tokens": int(prev_stats.get("reasoning_tokens", 0)) + record.reasoning_tokens,
+            "cost_cny": round(float(prev_stats.get("cost_cny", 0.0)) + record.cost_cny, 6),
+            "usage_complete": bool(prev_stats.get("usage_complete", True)) and record.usage_complete,
+        }
+
+        warnings = list(state.get("warnings") or [])
+        warnings.extend(record.warnings)
+
+        return {
+            "phase": "audit_agent",
+            "remaining_calls": new_remaining,
+            "stats": updated_stats,
+            "warnings": warnings,
+            "audit_report_path": str(audit_json_path),
+            "audit_requery_keys": sorted(seen_requery),
+            "audit_reseed_keys": sorted(seen_reseed),
+            "audit_attack_steps": apply_res.attack_steps or list(state.get("audit_attack_steps") or []),
+            "audit_agent_output": {
+                "status": record.status,
+                "stop_reason": record.stop_reason,
+                "skipped_model": record.skipped_model,
+                "summary": record.summary,
+                "removed_from_attack": apply_res.removed_from_attack,
+                "kept_as_context": apply_res.kept_as_context,
+                "marked_unresolved": apply_res.marked_unresolved,
+                "accepted_issues": apply_res.accepted_issues,
+                "requery_enqueued": apply_res.requery_enqueued,
+                "reseed_requests": apply_res.reseed_requests,
+                "hard_error_override_blocked": apply_res.hard_error_override_blocked,
+                "rejected_actions": apply_res.rejected_actions,
+            },
+        }
 
     def commit_audit(state: RunState) -> dict[str, Any]:
-        """提交审计轮次并决定是否回跳（当前桩直接进入导出，不无限循环）。"""
+        """提交审计轮次并根据去重结果、反馈上限和预算决定是否回跳 seed/trace 或导出。"""
         audit_round = int(state.get("audit_round") or 0) + 1
+        remaining = int(state.get("remaining_calls", 0))
+        max_feedback = rt.config.audit.max_feedback_rounds
+        out = dict(state.get("audit_agent_output") or {})
+        reseed_reqs = list(out.get("reseed_requests") or [])
+        requery_enqueued = int(out.get("requery_enqueued", 0))
+        removed = int(out.get("removed_from_attack", 0))
+        kept_ctx = int(out.get("kept_as_context", 0))
+
+        # 若审计修改了图成员角色，失效缓存使导出阶段重新执行确定性硬校验
+        if removed > 0 or kept_ctx > 0:
+            rt.last_audit_report = None
+
+        can_feedback = (
+            audit_round <= max_feedback
+            and remaining > 0
+            and not rt.deadline_exceeded()
+            and not bool(out.get("skipped_model", False))
+        )
+
+        next_route = "export"
+        pending_reseeds: list[dict[str, Any]] = []
+        max_trace_steps = int(state.get("max_trace_steps", rt.max_trace_steps))
+        steps_done = int(state.get("trace_steps_done", 0))
+
+        if can_feedback and reseed_reqs:
+            next_route = "seed"
+            pending_reseeds = reseed_reqs
+        elif can_feedback and requery_enqueued > 0:
+            next_route = "trace"
+            if steps_done >= max_trace_steps:
+                max_trace_steps = steps_done + min(requery_enqueued, 4)
+
+        history = list(state.get("audit_history") or [])
+        history.append(
+            {
+                "audit_round": audit_round,
+                "status": out.get("status", "PARTIAL"),
+                "removed_from_attack": removed,
+                "kept_as_context": kept_ctx,
+                "requery_enqueued": requery_enqueued,
+                "reseed_queued": len(pending_reseeds),
+                "next_route": next_route,
+                "stop_reason": out.get("stop_reason"),
+            }
+        )
+
+        audit_status = str(out.get("status") or state.get("audit_status") or "PARTIAL")
+        stop_reason = state.get("stop_reason")
+        if next_route == "export" and not stop_reason and out.get("stop_reason") not in (None, "COMPLETE"):
+            stop_reason = str(out["stop_reason"])
+
         return {
             "phase": "commit_audit",
             "audit_round": audit_round,
-            "next_route": "export",
+            "audit_status": audit_status,
+            "audit_history": history,
+            "pending_reseed_requests": pending_reseeds,
+            "max_trace_steps": max_trace_steps,
+            "stop_reason": stop_reason,
+            "next_route": next_route,
         }
 
     def export_prediction(state: RunState) -> dict[str, Any]:
-        """校验并可选原子写出两字段预测快照，更新 runs 状态。"""
+        """阶段 4.3：组织内部攻击故事线、独立选择 TA Top-3 与物理 ID 集合并原子写出两字段快照。"""
         seed_sum, trace_sum = rt.ensure_summaries()
         stop_reason = state.get("stop_reason") or "COMPLETE"
         run_status = "COMPLETE" if stop_reason == "COMPLETE" else "PARTIAL"
 
-        # 阶段 3.4 尚未完成独立审计，默认仅收集已确认 ATTACK 边的直接物理 ID（TA 留空，待阶段 4.3 排序填充）
-        graphs = rt.run_store.list_graphs(rt.run_id)
-        attack_eids: set[int] = set()
-        for g in graphs:
-            if g["status"] == "MERGED":
-                continue
-            for m in rt.run_store.list_graph_members(int(g["graph_id"]), roles=["ATTACK"]):
-                attack_eids.add(int(m["edge_id"]))
+        report = rt.last_audit_report
+        if report is None:
+            # 崩溃后若直接从 export 重放，或审计修改了图成员角色，必须重新硬校验而不能信任旧缓存。
+            report = rt.get_auditor().audit(
+                audit_round=max(1, int(state.get("audit_round") or 1)),
+                stop_reason=stop_reason,
+                persist=False,
+            )
+            rt.last_audit_report = report
 
-        edges_map = rt.repo.get_edges_batch(sorted(attack_eids), include_evidence=True, evidence_per_edge=6)
-        phys_ids: list[str] = []
-        seen_pids: set[str] = set()
-        for eid in sorted(attack_eids):
-            ed = edges_map.get(eid)
-            if not ed:
-                continue
-            for ev in ed.get("evidence") or []:
-                pid = ev["physical_id"]
-                if rt.valid_physical_ids is not None and pid not in rt.valid_physical_ids:
-                    continue
-                if pid not in seen_pids:
-                    seen_pids.add(pid)
-                    phys_ids.append(pid)
+        exporter = StorylineExporter(
+            rt.repo,
+            rt.run_store,
+            run_id=rt.run_id,
+            config=rt.config.export,
+            valid_physical_ids=rt.valid_physical_ids,
+        )
+        bundle = exporter.build_export_bundle(
+            det_report=report,
+            audit_attack_steps=list(state.get("audit_attack_steps") or []),
+            audit_status=str(state.get("audit_status") or report.status),
+            stop_reason=stop_reason,
+            persist_selected=True,
+        )
 
-        pred = Prediction(ta_physical_ids={}, physical_id_set=phys_ids)
-        if rt.valid_physical_ids is not None:
-            pred.validate_membership(rt.valid_physical_ids)
+        attack_graph_path = rt.run_store.db_path.parent / "attack_graph.json"
+        write_json_atomic(attack_graph_path, bundle.attack_graph.model_dump(mode="json"))
 
         exported_path: str | None = None
         if rt.prediction_output_path is not None:
-            rt.prediction_output_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = rt.prediction_output_path.with_suffix(rt.prediction_output_path.suffix + ".tmp")
-            tmp.write_text(
-                json.dumps(pred.to_output_dict(), ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
+            write_prediction_snapshot_safe(
+                rt.prediction_output_path,
+                bundle.prediction,
+                valid_physical_ids=rt.valid_physical_ids,
+                ta_evidence_limit=rt.config.export.ta_evidence_limit,
             )
-            tmp.replace(rt.prediction_output_path)
             exported_path = str(rt.prediction_output_path)
 
         prev_stats = dict(state.get("stats") or {})
         seed_calls = int(prev_stats.get("seed_model_calls", 0)) + seed_sum.model_calls
         trace_calls = int(prev_stats.get("trace_model_calls", 0)) + trace_sum.model_calls
+        audit_calls = int(prev_stats.get("audit_model_calls", 0))
+        pred_summary = bundle.attack_graph.prediction_summary
         stats = {
             "seed_model_calls": seed_calls,
             "trace_model_calls": trace_calls,
-            "total_model_calls": seed_calls + trace_calls,
+            "audit_model_calls": audit_calls,
+            "total_model_calls": seed_calls + trace_calls + audit_calls,
             "prompt_tokens": int(prev_stats.get("prompt_tokens", 0)) + seed_sum.prompt_tokens + trace_sum.prompt_tokens,
-            "completion_tokens": int(prev_stats.get("completion_tokens", 0)) + seed_sum.completion_tokens + trace_sum.completion_tokens,
-            "reasoning_tokens": int(prev_stats.get("reasoning_tokens", 0)) + seed_sum.reasoning_tokens + trace_sum.reasoning_tokens,
+            "completion_tokens": (
+                int(prev_stats.get("completion_tokens", 0))
+                + seed_sum.completion_tokens
+                + trace_sum.completion_tokens
+            ),
+            "reasoning_tokens": (
+                int(prev_stats.get("reasoning_tokens", 0))
+                + seed_sum.reasoning_tokens
+                + trace_sum.reasoning_tokens
+            ),
             "cost_cny": round(float(prev_stats.get("cost_cny", 0.0)) + seed_sum.cost_cny + trace_sum.cost_cny, 6),
-            "usage_complete": bool(prev_stats.get("usage_complete", True)) and seed_sum.usage_complete and trace_sum.usage_complete,
-            "attack_edges": len(attack_eids),
-            "predicted_physical_ids": len(phys_ids),
+            "usage_complete": (
+                bool(prev_stats.get("usage_complete", True))
+                and seed_sum.usage_complete
+                and trace_sum.usage_complete
+            ),
+            "attack_edges": int(pred_summary.get("confirmed_attack_edges", 0)),
+            "predicted_physical_ids": len(bundle.prediction.physical_id_set),
+            "predicted_ta_count": len(bundle.prediction.ta_physical_ids),
+            "predicted_ta_evidence": sum(len(v) for v in bundle.prediction.ta_physical_ids.values()),
+            "storyline_steps_count": len(bundle.attack_graph.storyline_attack_steps),
             "trace_steps_done": int(state.get("trace_steps_done", 0)),
+            "audit_rounds": int(state.get("audit_round", 0)),
+            "audit_status": str(state.get("audit_status") or report.status),
+            "audit_findings": sum(report.finding_counts.values()),
+            "invalid_evidence_blocked": len(report.blocked_physical_ids),
         }
         rt.run_store.update_run_status(
             rt.run_id,
@@ -707,6 +951,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             "phase": "export_prediction",
             "stop_reason": stop_reason,
             "exported_prediction_path": exported_path,
+            "attack_graph_path": str(attack_graph_path),
             "stats": stats,
         }
 

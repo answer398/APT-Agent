@@ -44,6 +44,16 @@ trace:
 
 audit:
   max_feedback_rounds: 2
+  raw_max_bytes: 4194304
+  max_evidence_per_edge: 1000
+  max_coverage_candidates: 5000
+
+export:
+  ta_evidence_limit: 3
+  min_ta_step_confidence: MEDIUM
+  max_physical_ids_per_edge: 5
+  include_corroborating_evidence: true
+  corroborating_max_per_edge: 2
 
 budget:
   global_hard_cost_cny: 20.0
