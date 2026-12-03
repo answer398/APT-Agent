@@ -459,6 +459,87 @@ class ProvenanceRepository:
         truncated = len(rows) > lim
         return {"items": [_row_to_edge_dict(r) for r in rows[:lim]], "truncated": truncated}
 
+    def get_rule_hits(
+        self,
+        *,
+        feature_version: str = "v1",
+        rule_id: str | None = None,
+        edge_id: int | None = None,
+        limit: int = DEFAULT_LIMIT,
+    ) -> dict[str, Any]:
+        """按 feature_version / rule_id / edge_id 读取已持久化的规则命中。"""
+        lim = _clamp_limit(limit)
+        clauses = ["feature_version = ?"]
+        params: list[Any] = [feature_version]
+        if rule_id is not None:
+            clauses.append("rule_id = ?")
+            params.append(rule_id)
+        if edge_id is not None:
+            clauses.append("edge_id = ?")
+            params.append(int(edge_id))
+        params.append(lim + 1)
+        rows = self._conn.execute(
+            f"SELECT feature_version, edge_id, rule_id, severity, detail_json "
+            f"FROM rule_hits WHERE {' AND '.join(clauses)} "
+            f"ORDER BY severity DESC, edge_id, rule_id LIMIT ?;",
+            params,
+        ).fetchall()
+        truncated = len(rows) > lim
+        items = [
+            {
+                "feature_version": r["feature_version"],
+                "edge_id": r["edge_id"],
+                "rule_id": r["rule_id"],
+                "severity": r["severity"],
+                "detail": _decode_json(r["detail_json"]),
+            }
+            for r in rows[:lim]
+        ]
+        return {"items": items, "truncated": truncated}
+
+    def get_edge_features(
+        self,
+        *,
+        feature_version: str = "v1",
+        edge_id: int | None = None,
+        relation: str | None = None,
+        limit: int = DEFAULT_LIMIT,
+    ) -> dict[str, Any]:
+        """按 feature_version 读取已持久化的特征与排序分数。"""
+        lim = _clamp_limit(limit)
+        clauses = ["f.feature_version = ?"]
+        params: list[Any] = [feature_version]
+        if edge_id is not None:
+            clauses.append("f.edge_id = ?")
+            params.append(int(edge_id))
+        if relation is not None:
+            clauses.append("e.relation = ?")
+            params.append(relation)
+        params.append(lim + 1)
+        rows = self._conn.execute(
+            f"SELECT f.feature_version, f.edge_id, e.relation, f.rule_score, f.rarity_score, "
+            f"       f.context_score, f.rank_score, f.feature_json "
+            f"FROM edge_features f JOIN edges e ON e.edge_id = f.edge_id "
+            f"WHERE {' AND '.join(clauses)} "
+            f"ORDER BY f.rank_score DESC, f.edge_id LIMIT ?;",
+            params,
+        ).fetchall()
+        truncated = len(rows) > lim
+        items = [
+            {
+                "feature_version": r["feature_version"],
+                "edge_id": r["edge_id"],
+                "relation": r["relation"],
+                "rule_score": r["rule_score"],
+                "rarity_score": r["rarity_score"],
+                "context_score": r["context_score"],
+                "rank_score": r["rank_score"],
+                "features": _decode_json(r["feature_json"]),
+            }
+            for r in rows[:lim]
+        ]
+        return {"items": items, "truncated": truncated}
+
     def explain_core_queries(self) -> dict[str, list[str]]:
         """返回核心索引查询的 EXPLAIN QUERY PLAN，用于验收是否命中索引。"""
         queries = {

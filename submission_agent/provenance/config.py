@@ -56,6 +56,9 @@ class DetectionConfig(BaseModel):
         }
     )
     group_representative_limit: int = Field(default=3, ge=1)
+    signature_representative_limit: int = Field(default=2, ge=1)
+    domain_rarity_quota_fraction: float = Field(default=0.5, ge=0.0, le=1.0)
+    rule_frequency_pivot: int = Field(default=20, ge=1)
     weights: DetectionWeights = Field(default_factory=DetectionWeights)
 
 

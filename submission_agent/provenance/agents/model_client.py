@@ -297,6 +297,13 @@ class ModelClient:
         est_cost = self._budget.estimate_call_cost_cny(est_prompt, max_tokens)
         attempts = 1 + self._config.retries
         last_error: str | None = None
+        acc_prompt = 0
+        acc_completion = 0
+        acc_reasoning = 0
+        acc_cost = 0.0
+        acc_est_cost = 0.0
+        acc_usage_complete = True
+        any_usage = False
 
         for _ in range(attempts):
             timeout = self._budget.effective_timeout(self._config.timeout_seconds, scenario_deadline)
@@ -333,12 +340,15 @@ class ModelClient:
                     timeout_seconds=timeout,
                 )
             except Exception as exc:
-                self._budget.settle(
+                settled_est = self._budget.settle(
                     reservation,
                     prompt_tokens=None,
                     completion_tokens=None,
                     usage_complete=False,
                 )
+                acc_est_cost += settled_est
+                acc_usage_complete = False
+                any_usage = True
                 last_error = redact_secrets(f"{type(exc).__name__}: {exc}")
                 continue
 
@@ -349,13 +359,26 @@ class ModelClient:
                 reasoning_tokens=reply.reasoning_tokens,
                 usage_complete=reply.usage_complete,
             )
+            any_usage = True
+            if reply.prompt_tokens is not None:
+                acc_prompt += reply.prompt_tokens
+            if reply.completion_tokens is not None:
+                acc_completion += reply.completion_tokens
+            if reply.reasoning_tokens is not None:
+                acc_reasoning += reply.reasoning_tokens
+            if reply.usage_complete:
+                acc_cost += settled_cost
+            else:
+                acc_est_cost += settled_cost
+                acc_usage_complete = False
+
             usage = ModelUsage(
-                prompt_tokens=reply.prompt_tokens,
-                completion_tokens=reply.completion_tokens,
-                reasoning_tokens=reply.reasoning_tokens,
-                usage_complete=reply.usage_complete,
-                cost_cny=settled_cost if reply.usage_complete else 0.0,
-                estimated_cost_cny=0.0 if reply.usage_complete else settled_cost,
+                prompt_tokens=acc_prompt if any_usage else None,
+                completion_tokens=acc_completion if any_usage else None,
+                reasoning_tokens=acc_reasoning if any_usage else None,
+                usage_complete=acc_usage_complete,
+                cost_cny=round(acc_cost, 6),
+                estimated_cost_cny=round(acc_est_cost, 6),
             )
 
             try:
@@ -380,6 +403,14 @@ class ModelClient:
 
         return ModelResponse(
             model=FIXED_MODEL_NAME,
+            usage=ModelUsage(
+                prompt_tokens=acc_prompt if any_usage and acc_usage_complete else None,
+                completion_tokens=acc_completion if any_usage and acc_usage_complete else None,
+                reasoning_tokens=acc_reasoning if any_usage and acc_usage_complete else None,
+                usage_complete=acc_usage_complete,
+                cost_cny=round(acc_cost, 6),
+                estimated_cost_cny=round(acc_est_cost, 6),
+            ),
             ok=False,
             degraded=True,
             error=last_error or "模型调用失败",

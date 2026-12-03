@@ -90,8 +90,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--no-fts5", action="store_true", help="禁用 FTS5 索引（仅用于降级测试）")
     p_ingest.add_argument("--no-benchmark", action="store_true", help="跳过发布后的查询性能抽样基准")
 
-    p_rank = sub.add_parser("rank", help="阶段 2：规则检测与候选排序（阶段 2 实现）")
-    p_rank.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录")
+    p_rules = sub.add_parser("detect-rules", help="阶段 2.1：运行通用规则检测并持久化 rule_hits")
+    p_rules.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_rules.add_argument("--rules", type=Path, default=None, help="自定义规则 YAML 路径（默认 rules_v1.yaml）")
+    p_rules.add_argument("--feature-version", type=str, default="v1", help="特征/规则结果版本标识")
+    p_rules.add_argument("--no-persist", action="store_true", help="仅评估不写入 rule_hits 表")
+    p_rules.add_argument("--output", type=Path, default=None, help="规则检测报告 JSON 输出路径")
+
+    p_feat = sub.add_parser("compute-features", help="阶段 2.2：计算行为签名、稀有度分位数、数值异常与 rank_score")
+    p_feat.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_feat.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_feat.add_argument("--top-k", type=int, default=20, help="每种关系导出的 Top-K 供人工核验")
+    p_feat.add_argument("--no-persist", action="store_true", help="仅计算不写入 edge_features 表")
+    p_feat.add_argument("--output", type=Path, default=None, help="特征报告 JSON 输出路径")
+
+    p_rank = sub.add_parser("rank", help="阶段 2.3：多池候选排名、去重合并与覆盖报告（可选重算 2.1/2.2）")
+    p_rank.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_rank.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_rank.add_argument("--recompute", action="store_true", help="排名前自动重跑阶段 2.1 规则与 2.2 特征")
+    p_rank.add_argument("--output-jsonl", type=Path, default=None, help="seed_candidates.jsonl 输出路径")
+    p_rank.add_argument("--output-report", type=Path, default=None, help="池覆盖报告 JSON 输出路径")
+
+    p_seed = sub.add_parser("seed", help="阶段 2.4：运行 Seed Agent 研判候选并写入 run.sqlite")
+    p_seed.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
+    p_seed.add_argument("--run-db", type=Path, default=None, help="run.sqlite 输出路径（默认 <build目录>/run.sqlite）")
+    p_seed.add_argument("--run-id", type=str, default=None, help="运行 ID（默认自动生成）")
+    p_seed.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_seed.add_argument("--max-candidates", type=int, default=48, help="首轮送入 Seed Agent 的最大候选数")
+    p_seed.add_argument("--batch-size", type=int, default=None, help="单批送审候选数（默认读取配置 12）")
+    p_seed.add_argument("--mock-model", action="store_true", help="使用本地 Mock 模型（不调用真实网关）")
+    p_seed.add_argument("--output", type=Path, default=None, help="Seed 运行摘要 JSON 输出路径")
 
     p_run = sub.add_parser("run", help="运行场景调度器（支持 --mock-model）")
     p_run.add_argument("--data-root", type=Path, required=True, help="包含多个场景的只读根目录")
@@ -169,9 +197,100 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0 if report.status == "PUBLISHED" else 1
 
+    if args.command == "detect-rules":
+        from submission_agent.provenance.detection.engine import run_rule_detection
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        _, report = run_rule_detection(
+            db_path,
+            rules_path=args.rules,
+            feature_version=args.feature_version,
+            persist=not args.no_persist,
+            output_report_path=args.output,
+        )
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "compute-features":
+        from submission_agent.provenance.detection.features import compute_edge_features
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        cfg = load_config()
+        report = compute_edge_features(
+            db_path,
+            feature_version=args.feature_version,
+            weights=cfg.detection.weights,
+            rule_frequency_pivot=cfg.detection.rule_frequency_pivot,
+            persist=not args.no_persist,
+            top_k_per_relation=args.top_k,
+            output_report_path=args.output,
+        )
+        summary = {
+            "scenario_id": report.scenario_id,
+            "build_id": report.build_id,
+            "feature_version": report.feature_version,
+            "total_edges": report.total_edges,
+            "rule_hit_edges": report.rule_hit_edges,
+            "low_support_edges": report.low_support_edges,
+            "numeric_anomaly_edges": report.numeric_anomaly_edges,
+            "persisted": report.persisted,
+            "elapsed_seconds": report.elapsed_seconds,
+            "relations": len(report.by_relation),
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "rank":
-        print("rank 将在阶段 2 实现。", file=sys.stderr)
-        return 2
+        from submission_agent.provenance.detection.engine import run_rule_detection
+        from submission_agent.provenance.detection.features import compute_edge_features
+        from submission_agent.provenance.detection.ranking import rank_seed_candidates
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        cfg = load_config()
+        if args.recompute:
+            run_rule_detection(db_path, feature_version=args.feature_version, persist=True)
+            compute_edge_features(
+                db_path,
+                feature_version=args.feature_version,
+                weights=cfg.detection.weights,
+                rule_frequency_pivot=cfg.detection.rule_frequency_pivot,
+                persist=True,
+                top_k_per_relation=0,
+            )
+        _, _, report = rank_seed_candidates(
+            db_path,
+            feature_version=args.feature_version,
+            detection_config=cfg.detection,
+            output_jsonl_path=args.output_jsonl,
+            output_report_path=args.output_report,
+        )
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "seed":
+        from submission_agent.provenance.agents.model_client import ModelClient
+        from submission_agent.provenance.agents.seed import run_seed_stage
+        from submission_agent.provenance.budget import BudgetManager
+
+        db_path = args.build / "provenance.sqlite" if args.build.is_dir() else args.build
+        run_db_path = args.run_db or (db_path.parent / "run.sqlite")
+        cfg = load_config()
+        if args.batch_size is not None:
+            cfg.seed.batch_size = args.batch_size
+        budget = BudgetManager(cfg.budget, cfg.model)
+        client = ModelClient.from_env(cfg.model, budget, use_mock=args.mock_model)
+        summary = run_seed_stage(
+            db_path,
+            run_db_path,
+            model_client=client,
+            config=cfg,
+            run_id=args.run_id,
+            feature_version=args.feature_version,
+            max_candidates=args.max_candidates,
+            output_summary_path=args.output,
+        )
+        print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if summary.stop_reason in ("COMPLETE", "NO_CANDIDATES") else 1
 
     if args.command == "run":
         from submission_agent.runner import run_from_paths

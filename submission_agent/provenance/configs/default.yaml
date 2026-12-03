@@ -21,13 +21,16 @@ detection:
     PATTERN: 50
     EXPLORE: 20
   group_representative_limit: 3
+  signature_representative_limit: 2
+  domain_rarity_quota_fraction: 0.5
+  rule_frequency_pivot: 20
   weights:
     rule: 0.4
     rarity: 0.3
     context: 0.3
 
 seed:
-  batch_size: 12
+  batch_size: 8
   max_context_rounds: 2
 
 trace:
@@ -56,5 +59,5 @@ model:
   input_cny_per_million: 0.8
   output_cny_per_million: 2.8
   temperature: 0
-  timeout_seconds: 30
+  timeout_seconds: 60
   retries: 1
