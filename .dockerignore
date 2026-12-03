@@ -1,0 +1,26 @@
+# Exclude training data, gold labels, docs, scripts, tests, secrets, and local artifacts
+data/
+scoring/
+scripts/
+docs/
+tests/
+.env
+.env.*
+.venv/
+.git/
+.gitignore
+.local-output/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.tar
+.DS_Store
+requirements.in
+requirements-dev.in
+pyproject.toml

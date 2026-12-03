@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local env & secrets
+.env
+.env.*
+
+# Local training data & outputs & databases
+data/train/
+.local-output/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
+
+# Docker exports
+*.tar

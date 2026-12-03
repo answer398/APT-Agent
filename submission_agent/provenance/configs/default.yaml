@@ -1,0 +1,60 @@
+config_version: v1
+schema_version: v1
+parser_version: v1
+
+storage:
+  batch_size: 5000
+  busy_timeout_ms: 5000
+
+normalization:
+  group_window_seconds: 300
+  allow_ambiguous_merge: false
+
+detection:
+  feature_version: v1
+  pool_limits:
+    HIGH_RULE: 50
+    EXECUTION: 50
+    FILE_CONFIG: 50
+    NETWORK: 50
+    AUTH: 30
+    PATTERN: 50
+    EXPLORE: 20
+  group_representative_limit: 3
+  weights:
+    rule: 0.4
+    rarity: 0.3
+    context: 0.3
+
+seed:
+  batch_size: 12
+  max_context_rounds: 2
+
+trace:
+  initial_depth: 3
+  max_depth: 6
+  neighbor_limit: 25
+  weak_window_seconds: 300
+  max_tasks: 200
+  stagnation_rounds: 2
+
+audit:
+  max_feedback_rounds: 2
+
+budget:
+  global_hard_cost_cny: 20.0
+  global_soft_cost_cny: 18.0
+  global_hard_wall_seconds: 3600
+  global_soft_wall_seconds: 3450
+  second_pass_fraction: 0.15
+  max_model_calls_per_scenario: 40
+  graph_recursion_limit: 1500
+
+model:
+  name: glm-5.3-flash
+  reasoning_effort: low
+  input_cny_per_million: 0.8
+  output_cny_per_million: 2.8
+  temperature: 0
+  timeout_seconds: 30
+  retries: 1
