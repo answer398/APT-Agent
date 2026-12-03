@@ -60,7 +60,11 @@ def _process_hint(
     return hint
 
 
-def parse_ecar(raw: RawRecord) -> list[ObservationCandidate]:
+def parse_ecar(
+    raw: RawRecord,
+    *,
+    parsed_obj: dict[str, Any] | None = None,
+) -> list[ObservationCandidate]:
     """解析单条 ECAR 记录为 ObservationCandidate 列表。"""
     pids = list(raw.physical_ids)
     dir_host = infer_host_from_filepath(raw.filepath)
@@ -78,20 +82,23 @@ def parse_ecar(raw: RawRecord) -> list[ObservationCandidate]:
             )
         ]
 
-    try:
-        obj = json.loads(raw.raw_text)
-    except json.JSONDecodeError as exc:
-        return [
-            ObservationCandidate(
-                source="ECAR",
-                relation="PARSE_ERROR",
-                host_key=dir_host,
-                attributes={"parse_error": str(exc)},
-                physical_ids=pids,
-                parse_status="ERROR",
-                warnings=[f"json decode error: {exc.msg}"],
-            )
-        ]
+    if parsed_obj is not None:
+        obj: Any = parsed_obj
+    else:
+        try:
+            obj = json.loads(raw.raw_text)
+        except json.JSONDecodeError as exc:
+            return [
+                ObservationCandidate(
+                    source="ECAR",
+                    relation="PARSE_ERROR",
+                    host_key=dir_host,
+                    attributes={"parse_error": str(exc)},
+                    physical_ids=pids,
+                    parse_status="ERROR",
+                    warnings=[f"json decode error: {exc.msg}"],
+                )
+            ]
 
     if not isinstance(obj, dict):
         return [

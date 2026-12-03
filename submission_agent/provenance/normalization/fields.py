@@ -7,17 +7,22 @@ import ipaddress
 import re
 import urllib.parse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from typing import Any, Literal
 
 _NULL_TOKENS = frozenset({"", "-", "null", "none", "n/a", "(null)"})
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
 
 _ISO_FRAC_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"
 )
 _WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
 _UNC_RE = re.compile(r"^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$")
+_MULTI_BACKSLASH_RE = re.compile(r"\\+")
+_MULTI_SLASH_RE = re.compile(r"/+")
 _GUID_RE = re.compile(
     r"^\{?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\}?$"
 )
@@ -86,6 +91,15 @@ def parse_unix_seconds(val: Any) -> tuple[int | None, int | None]:
     return sec * 1_000_000, 1_000_000
 
 
+@lru_cache(maxsize=512)
+def _date_part_epoch_seconds(date_part: str) -> int | None:
+    try:
+        d = date(int(date_part[0:4]), int(date_part[5:7]), int(date_part[8:10]))
+    except ValueError:
+        return None
+    return (d.toordinal() - _EPOCH_ORDINAL) * 86400
+
+
 def parse_iso_timestamp(val: Any, *, assume_utc: bool = True) -> tuple[int | None, int | None]:
     """解析 ISO-8601 / Windows XML 7 位小数 / Sysmon UtcTime 为 UTC 微秒并计算精度。
 
@@ -112,25 +126,33 @@ def parse_iso_timestamp(val: Any, *, assume_utc: bool = True) -> tuple[int | Non
             microseconds = int(frac_part.ljust(6, "0"))
             precision_us = 10 ** (6 - frac_len)
 
-    if tz_part is None:
-        if not assume_utc:
+    if tz_part is None and not assume_utc:
+        return None, None
+
+    # 高频快速路径：直接缓存日期天偏移并纯整数算术换算 UTC 微秒
+    if tz_part is None or tz_part in ("Z", "+00:00", "+0000", "-00:00", "-0000"):
+        day_sec = _date_part_epoch_seconds(date_part)
+        if day_sec is None:
             return None, None
-        tz_norm = "+00:00"
-    elif tz_part == "Z":
-        tz_norm = "+00:00"
-    elif ":" not in tz_part and len(tz_part) == 5:
+        hh = int(time_part[0:2])
+        mm = int(time_part[3:5])
+        ss = int(time_part[6:8])
+        if hh > 23 or mm > 59 or ss > 59:
+            return None, None
+        return (day_sec + hh * 3600 + mm * 60 + ss) * 1_000_000 + microseconds, precision_us
+
+    if ":" not in tz_part and len(tz_part) == 5:
         tz_norm = f"{tz_part[:3]}:{tz_part[3:]}"
     else:
         tz_norm = tz_part
 
     iso_str = f"{date_part}T{time_part}.{microseconds:06d}{tz_norm}"
     try:
-        dt = datetime.fromisoformat(iso_str).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(iso_str).astimezone(UTC)
     except ValueError:
         return None, None
 
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    delta = dt - epoch
+    delta = dt - _UTC_EPOCH
     total_us = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
     return total_us, precision_us
 
@@ -141,11 +163,10 @@ def parse_web_access_time(val: Any) -> tuple[int | None, int | None]:
     if text is None:
         return None, None
     try:
-        dt = datetime.strptime(text, "%d/%b/%Y:%H:%M:%S %z").astimezone(timezone.utc)
+        dt = datetime.strptime(text, "%d/%b/%Y:%H:%M:%S %z").astimezone(UTC)
     except ValueError:
         return None, None
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    delta = dt - epoch
+    delta = dt - _UTC_EPOCH
     total_us = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
     return total_us, 1_000_000
 
@@ -238,11 +259,8 @@ def normalize_domain(val: Any) -> str | None:
     return normalize_host(val)
 
 
-def normalize_ip(val: Any) -> str | None:
-    """标准化 IPv4 / IPv6 地址；自动剥离 IPv4-mapped IPv6（::ffff:x.x.x.x）。"""
-    text = clean_str(val)
-    if text is None:
-        return None
+@lru_cache(maxsize=8192)
+def _normalize_ip_cached(text: str) -> str | None:
     # 剥离可能带有的 IPv6 方括号
     if text.startswith("[") and text.endswith("]"):
         text = text[1:-1]
@@ -253,6 +271,14 @@ def normalize_ip(val: Any) -> str | None:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return str(addr.ipv4_mapped)
     return str(addr)
+
+
+def normalize_ip(val: Any) -> str | None:
+    """标准化 IPv4 / IPv6 地址；自动剥离 IPv4-mapped IPv6（::ffff:x.x.x.x）。"""
+    text = clean_str(val)
+    if text is None:
+        return None
+    return _normalize_ip_cached(text)
 
 
 def normalize_protocol(val: Any) -> str | None:
@@ -277,12 +303,8 @@ class NormalizedPath:
     unc_share: str | None = None
 
 
-def normalize_path(val: Any, *, is_windows: bool | None = None) -> NormalizedPath | None:
-    """规范化文件路径：Windows 统一反斜杠并小写折叠，Linux 保留大小写。"""
-    text = clean_str(val)
-    if text is None:
-        return None
-
+@lru_cache(maxsize=16384)
+def _normalize_path_cached(text: str, is_windows: bool | None) -> NormalizedPath:
     unc_match = _UNC_RE.match(text)
     if unc_match:
         server = unc_match.group(1).lower()
@@ -308,16 +330,24 @@ def normalize_path(val: Any, *, is_windows: bool | None = None) -> NormalizedPat
         unified = text.replace("/", "\\")
         # 折叠多余反斜杠（保留开头可能存在的单反斜杠如 \device\...）
         if unified.startswith("\\"):
-            key = "\\" + re.sub(r"\\+", r"\\", unified.lstrip("\\")).lower()
+            key = "\\" + _MULTI_BACKSLASH_RE.sub(r"\\", unified.lstrip("\\")).lower()
         else:
-            key = re.sub(r"\\+", r"\\", unified).lower()
+            key = _MULTI_BACKSLASH_RE.sub(r"\\", unified).lower()
         return NormalizedPath(raw=text, compare_key=key, is_windows=True)
 
     # Linux 区分大小写，仅折叠多余斜杠
-    key = re.sub(r"/+", "/", text)
+    key = _MULTI_SLASH_RE.sub("/", text)
     if len(key) > 1 and key.endswith("/"):
         key = key.rstrip("/")
     return NormalizedPath(raw=text, compare_key=key, is_windows=False)
+
+
+def normalize_path(val: Any, *, is_windows: bool | None = None) -> NormalizedPath | None:
+    """规范化文件路径：Windows 统一反斜杠并小写折叠，Linux 保留大小写。"""
+    text = clean_str(val)
+    if text is None:
+        return None
+    return _normalize_path_cached(text, is_windows)
 
 
 def normalize_outcome(val: Any) -> Literal["success", "failure", "unknown"]:

@@ -182,6 +182,9 @@ def load_scenario_index(
     id_to_location: dict[str, tuple[str, int]] = {}
     location_buckets: dict[tuple[str, int], list[str]] = defaultdict(list)
     invalid_entries: list[InvalidIndexEntry] = []
+    # 同一场景通常仅数十个文件路径，按原始 filepath 字符串缓存规范化与符号链接逃逸校验结果，
+    # 避免对数十万索引条目重复执行数百万次 realpath/lstat 系统调用。
+    validated_paths: dict[str, tuple[str | None, str | None]] = {}
 
     for physical_id, raw_entry in raw_obj.items():
         if not isinstance(physical_id, str) or not physical_id.strip() or physical_id != physical_id.strip():
@@ -198,11 +201,24 @@ def load_scenario_index(
             invalid_entries.append(err)
             continue
 
+        raw_fp = raw_entry.get("filepath")
         try:
-            norm_path = normalize_index_filepath(raw_entry.get("filepath"))
+            if isinstance(raw_fp, str) and raw_fp in validated_paths:
+                norm_path, cached_err = validated_paths[raw_fp]
+                if cached_err is not None or norm_path is None:
+                    raise IndexValidationError(cached_err or "filepath 校验失败")
+            else:
+                try:
+                    norm_path = normalize_index_filepath(raw_fp)
+                    # 提前校验路径安全（含已存在文件的符号链接逃逸检查）
+                    resolve_safe_data_path(norm_path, resolved_data)
+                except IndexValidationError as path_exc:
+                    if isinstance(raw_fp, str):
+                        validated_paths[raw_fp] = (None, str(path_exc))
+                    raise
+                if isinstance(raw_fp, str):
+                    validated_paths[raw_fp] = (norm_path, None)
             rec_idx = validate_record_index(raw_entry.get("linenumber"))
-            # 提前校验路径安全（含已存在文件的符号链接逃逸检查）
-            resolve_safe_data_path(norm_path, resolved_data)
         except IndexValidationError as exc:
             if strict:
                 raise IndexValidationError(f"{physical_id}: {exc}") from exc
@@ -217,7 +233,7 @@ def load_scenario_index(
     files_to_positions: dict[str, dict[int, tuple[str, ...]]] = defaultdict(dict)
     duplicate_locations: list[DuplicateLocation] = []
 
-    for (fp, rec_idx), pids in sorted(location_buckets.items()):
+    for (fp, rec_idx), pids in location_buckets.items():
         pid_tuple = tuple(pids)
         index_by_location[(fp, rec_idx)] = pid_tuple
         files_to_positions[fp][rec_idx] = pid_tuple
@@ -225,6 +241,7 @@ def load_scenario_index(
             duplicate_locations.append(
                 DuplicateLocation(filepath=fp, record_index=rec_idx, physical_ids=pid_tuple)
             )
+    duplicate_locations.sort(key=lambda d: (d.filepath, d.record_index))
 
     file_summaries: dict[str, FileIndexSummary] = {}
     for fp, pos_map in sorted(files_to_positions.items()):

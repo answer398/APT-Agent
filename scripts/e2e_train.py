@@ -4,18 +4,19 @@ Uses official Docker entrypoint and scorer; never mounts gold labels.
 Only standard library dependencies on host. Metrics contract: PROVENANCE_METRICS JSON.
 """
 from __future__ import annotations
+
 import argparse
 import csv
 import datetime as dt
 import json
 import math
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 
 MODEL = 'glm-5.3-flash'
 PREFIX = 'PROVENANCE_METRICS '
@@ -142,6 +143,66 @@ def show(rows, summary):
     print('N/A = 未报告，不代表0；* = 已知费用下界，可能还有未统计调用。')
 
 
+CONTAINER_LOCAL_WORK_DIR = '/tmp/provenance'
+
+
+def build_docker_run_command(
+    *,
+    root: Path,
+    image: str,
+    container: str,
+    answers: Path,
+    names: list[str],
+    save_workdir: bool = False,
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """构造 docker run 命令；--save-workdir 始终在容器本地高速 /tmp/provenance 写库，避免 VirtioFS 写入放大。"""
+    command = ['docker', 'run']
+    if not save_workdir:
+        command.append('--rm')
+    command += [
+        '--name', container,
+        '-e', 'ANSWER_PATH=/output',
+        '-e', 'DATA_PATH=/data',
+        '-e', f'PROVENANCE_WORK_DIR={CONTAINER_LOCAL_WORK_DIR}',
+        '-e', 'OPENAI_BASE_URL',
+        '-e', 'OPENAI_API_KEY',
+        '-e', 'OPENAI_MODEL',
+        '-e', 'PROVENANCE_BUDGET_CNY',
+        '-e', 'PROVENANCE_DEADLINE_SECONDS',
+        '--mount', f'type=bind,src={answers},dst=/output',
+    ]
+    active_env = env if env is not None else os.environ
+    if active_env.get('PROVENANCE_WIRE_MODEL'):
+        command += ['-e', 'PROVENANCE_WIRE_MODEL']
+    for name in names:
+        s = root / 'data/train' / name
+        for entry in ('data', 'Label_Index.json'):
+            command += ['--mount', f'type=bind,src={s / entry},dst=/data/{name}/{entry},readonly']
+    command += [image]
+    return command
+
+
+def sync_container_workdir(container: str, workdir: Path) -> tuple[bool, float]:
+    """容器结束后将本地 /tmp/provenance 诊断产物同步回宿主机 workdir。"""
+    workdir.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    cp = subprocess.run(
+        ['docker', 'cp', f'{container}:{CONTAINER_LOCAL_WORK_DIR}/.', str(workdir)],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        check=False,
+    )
+    elapsed = time.monotonic() - t0
+    if cp.returncode != 0:
+        msg = (cp.stderr or cp.stdout or '').strip()
+        print(f'[e2e] 同步容器工作目录失败（已跳过）: {msg}', file=sys.stderr, flush=True)
+        return False, elapsed
+    return True, elapsed
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--project-root', type=Path, default=Path.cwd())
@@ -152,7 +213,7 @@ def main():
     p.add_argument('--budget-cny', type=float, help='local cap <=20; overrides simulation cost')
     p.add_argument('--deadline-seconds', type=int, help='local cap <=3600; overrides simulation deadline')
     p.add_argument('--save-workdir', action='store_true',
-                   help='mount host work directory into /work for post-run stage diagnostics (never in answers/)')
+                   help='write into container-local /tmp/provenance during run and copy back to host work/ after exit (avoids VirtioFS amplification)')
     args = p.parse_args()
     root = args.project_root.resolve()
     names = list(dict.fromkeys(args.scenario or ['A1','A2','A3']))
@@ -181,35 +242,39 @@ def main():
     env.update(OPENAI_MODEL=json.dumps([MODEL]), PROVENANCE_BUDGET_CNY=str(budget),
                PROVENANCE_DEADLINE_SECONDS=str(deadline))
     container = 'provenance-e2e-'+runid.lower()
-    command = ['docker','run','--rm','--name',container,
-               '-e','ANSWER_PATH=/output','-e','DATA_PATH=/data',
-               '-e','OPENAI_BASE_URL','-e','OPENAI_API_KEY','-e','OPENAI_MODEL',
-               '-e','PROVENANCE_BUDGET_CNY','-e','PROVENANCE_DEADLINE_SECONDS',
-               '--mount',f'type=bind,src={answers},dst=/output']
-    if args.save_workdir:
-        workdir = out/'work'
-        workdir.mkdir(parents=True, exist_ok=True)
-        command += ['-e','PROVENANCE_WORK_DIR=/work',
-                    '--mount',f'type=bind,src={workdir},dst=/work']
-    for name in names:
-        s = root/'data/train'/name
-        for entry in ('data','Label_Index.json'):
-            command += ['--mount',f'type=bind,src={s/entry},dst=/data/{name}/{entry},readonly']
-    command += [args.image]
+    command = build_docker_run_command(
+        root=root,
+        image=args.image,
+        container=container,
+        answers=answers,
+        names=names,
+        save_workdir=args.save_workdir,
+        env=env,
+    )
     log = out/'container.log'
     print(f'启动 {len(names)} 个训练场景；模型 {MODEL}；日志：{log}',flush=True)
     start = time.monotonic(); rc = None; timed_out = False
-    with log.open('w',encoding='utf-8') as f:
-        try:
-            proc = subprocess.run(command,env=env,cwd=root,stdout=f,stderr=subprocess.STDOUT,timeout=deadline)
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
+    workdir_sync_seconds = 0.0
+    try:
+        with log.open('w',encoding='utf-8') as f:
+            try:
+                proc = subprocess.run(command,env=env,cwd=root,stdout=f,stderr=subprocess.STDOUT,timeout=deadline)
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                if args.save_workdir:
+                    subprocess.run(['docker','stop','-t','5',container],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
+                else:
+                    subprocess.run(['docker','rm','-f',container],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
+            except KeyboardInterrupt:
+                subprocess.run(['docker','rm','-f',container],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
+                raise
+        wall = time.monotonic()-start
+        if args.save_workdir:
+            _, workdir_sync_seconds = sync_container_workdir(container, out/'work')
+    finally:
+        if args.save_workdir:
             subprocess.run(['docker','rm','-f',container],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
-        except KeyboardInterrupt:
-            subprocess.run(['docker','rm','-f',container],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
-            raise
-    wall = time.monotonic()-start
     metrics = load_metrics(log,names)
     rows = []
     for name in names:
@@ -225,7 +290,7 @@ def main():
     done = answers/'done.txt'
     summary = {'model':MODEL,'scenarios':names,'mean_score':sum(r['total_score'] for r in rows)/len(rows),
                'mean_subscores':{k:sum(r[k] for r in rows)/len(rows) for k in ('ta_score_30','id_score_20','step_score_50')},
-               'container_seconds':wall,'build_seconds':build_seconds,'returncode':rc,'timed_out':timed_out,
+               'container_seconds':wall,'build_seconds':build_seconds,'workdir_sync_seconds':round(workdir_sync_seconds, 3),'returncode':rc,'timed_out':timed_out,
                'done_ok':done.is_file() and done.stat().st_size==0,'unexpected_answer_files':sorted(actual-allowed),
                'budget_cny':budget,'deadline_seconds':deadline,'usage_complete':usage_complete,
                'known_cost_cny':sum(costs) if costs else None,

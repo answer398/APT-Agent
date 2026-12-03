@@ -8,8 +8,6 @@ from pathlib import Path
 SCHEMA_VERSION = "v1"
 
 CORE_TABLES_DDL = """
-PRAGMA foreign_keys=ON;
-
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -245,16 +243,35 @@ CREATE VIRTUAL TABLE edge_search_fts USING fts5(
 """
 
 
-def open_writer_connection(db_path: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
-    """打开阶段 1 单写入者连接（构建期启用 WAL 与大缓存加速批量写入）。"""
+def open_writer_connection(
+    db_path: Path,
+    *,
+    busy_timeout_ms: int = 5000,
+    bulk_build: bool = False,
+) -> sqlite3.Connection:
+    """打开阶段 1 单写入者连接。
+
+    当 ``bulk_build=True`` 时（仅用于原子发布前的临时建库文件），启用
+    ``synchronous=OFF``、``journal_mode=MEMORY``、``locking_mode=EXCLUSIVE``、
+    256MB 页缓存并推迟外键检查至 ``verify_and_finalize_db()``，大幅加速批量装载。
+    """
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA temp_store=MEMORY;")
-    conn.execute("PRAGMA cache_size=-65536;")  # ~64MB
+    if bulk_build:
+        conn.execute("PRAGMA page_size=8192;")
+        conn.execute("PRAGMA locking_mode=EXCLUSIVE;")
+        conn.execute("PRAGMA journal_mode=MEMORY;")
+        conn.execute("PRAGMA synchronous=OFF;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-262144;")  # ~256MB
+        conn.execute("PRAGMA foreign_keys=OFF;")
+    else:
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-65536;")  # ~64MB
     return conn
 
 
@@ -272,30 +289,37 @@ def open_readonly_connection(db_path: Path, *, busy_timeout_ms: int = 5000) -> s
     return conn
 
 
+def create_fts5_table(conn: sqlite3.Connection) -> bool:
+    """创建 FTS5 全文搜索虚表；若当前 SQLite 不支持 FTS5 则降级返回 False。"""
+    try:
+        conn.executescript(FTS5_DDL)
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
 def init_schema(conn: sqlite3.Connection, *, enable_fts5: bool = True) -> bool:
-    """初始化核心表；若环境支持 FTS5 则创建全文索引表并返回是否启用。"""
+    """初始化核心表；若 enable_fts5=True 且环境支持 FTS5 则立即创建全文索引表。"""
     conn.executescript(CORE_TABLES_DDL)
-    fts_ok = False
     if enable_fts5:
-        try:
-            conn.executescript(FTS5_DDL)
-            fts_ok = True
-        except sqlite3.OperationalError:
-            fts_ok = False
-    return fts_ok
+        return create_fts5_table(conn)
+    return False
 
 
-def create_secondary_indexes(conn: sqlite3.Connection) -> None:
-    """批量装载完成后统一构建二级索引并执行 ANALYZE。"""
+def create_secondary_indexes(conn: sqlite3.Connection, *, analyze: bool = True) -> None:
+    """批量装载完成后统一构建二级索引并可选执行 ANALYZE。"""
     conn.executescript(SECONDARY_INDEXES_DDL)
-    conn.execute("ANALYZE;")
+    if analyze:
+        conn.execute("ANALYZE;")
     conn.commit()
 
 
 def verify_and_finalize_db(conn: sqlite3.Connection) -> tuple[bool, list[str]]:
-    """发布前执行完整性检查、外键检查与 WAL checkpoint，切回单文件模式。"""
+    """发布前执行外键检查、完整性检查与日志模式收尾，切回干净单文件模式。"""
     errors: list[str] = []
 
+    # 无论构建期是否临时关闭外键，发布前强制开启并全表核验外键约束
+    conn.execute("PRAGMA foreign_keys=ON;")
     fk_rows = conn.execute("PRAGMA foreign_key_check;").fetchall()
     if fk_rows:
         errors.append(f"foreign_key_check failed: {len(fk_rows)} violations (first={fk_rows[0]})")
@@ -304,7 +328,13 @@ def verify_and_finalize_db(conn: sqlite3.Connection) -> tuple[bool, list[str]]:
     if not ic_rows or ic_rows[0][0] != "ok":
         errors.append(f"integrity_check failed: {ic_rows[:3]}")
 
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    jmode_row = conn.execute("PRAGMA journal_mode;").fetchone()
+    if jmode_row and str(jmode_row[0]).lower() == "wal":
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
     conn.execute("PRAGMA journal_mode=DELETE;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA locking_mode=NORMAL;")
+    # 触发一次轻量只读访问以退出 EXCLUSIVE 锁定模式
+    conn.execute("SELECT COUNT(*) FROM meta;").fetchone()
     conn.commit()
     return len(errors) == 0, errors

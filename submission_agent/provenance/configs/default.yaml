@@ -5,6 +5,7 @@ parser_version: v1
 storage:
   batch_size: 5000
   busy_timeout_ms: 5000
+  ingest_workers: 0
 
 normalization:
   group_window_seconds: 300

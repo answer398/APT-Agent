@@ -3,6 +3,7 @@
 from submission_agent.provenance.storage.builder import BuildReport, build_scenario_db
 from submission_agent.provenance.storage.db import (
     SCHEMA_VERSION,
+    create_fts5_table,
     create_secondary_indexes,
     init_schema,
     open_readonly_connection,
@@ -16,6 +17,7 @@ __all__ = [
     "ProvenanceRepository",
     "SCHEMA_VERSION",
     "build_scenario_db",
+    "create_fts5_table",
     "create_secondary_indexes",
     "init_schema",
     "open_readonly_connection",

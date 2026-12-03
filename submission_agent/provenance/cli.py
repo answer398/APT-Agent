@@ -89,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--work-dir", type=Path, default=None, help="事实库输出目录（默认 .local-output/builds/<场景名>）")
     p_ingest.add_argument("--no-fts5", action="store_true", help="禁用 FTS5 索引（仅用于降级测试）")
     p_ingest.add_argument("--no-benchmark", action="store_true", help="跳过发布后的查询性能抽样基准")
+    p_ingest.add_argument("--workers", type=int, default=None, help="并发解析进程数（默认按配置自动 min(4, cpu_count)）")
 
     p_rules = sub.add_parser("detect-rules", help="阶段 2.1：运行通用规则检测并持久化 rule_hits")
     p_rules.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
@@ -255,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
             work_dir,
             enable_fts5=not args.no_fts5,
             run_benchmark=not args.no_benchmark,
+            max_workers=args.workers,
         )
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return 0 if report.status == "PUBLISHED" else 1

@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from submission_agent.provenance.ingestion.index import load_scenario_index
-from submission_agent.provenance.ingestion.reader import RawRecord, iter_records
+from submission_agent.provenance.ingestion.reader import (
+    RawRecord,
+    iter_records_with_parsed,
+)
 from submission_agent.provenance.normalization.fields import infer_host_from_filepath
 from submission_agent.provenance.normalization.models import ObservationCandidate
 from submission_agent.provenance.normalization.parsers.ecar import parse_ecar
@@ -19,19 +23,25 @@ from submission_agent.provenance.normalization.parsers.text_logs import (
     parse_syslog,
     parse_web_access,
 )
-from submission_agent.provenance.normalization.parsers.windows_xml import parse_windows_xml
+from submission_agent.provenance.normalization.parsers.windows_xml import (
+    parse_windows_xml,
+    parse_windows_xml_fields,
+)
 from submission_agent.provenance.normalization.parsers.zeek import parse_zeek
 
 
-def parse_record(raw: RawRecord) -> list[ObservationCandidate]:
-    """统一入口：将单条 RawRecord 解析为一个或多个 ObservationCandidate。"""
+def parse_record(raw: RawRecord, *, pre_parsed: Any = None) -> list[ObservationCandidate]:
+    """统一入口：将单条 RawRecord 解析为一个或多个 ObservationCandidate（可选复用单遍预解析载荷）。"""
     src = raw.source
     if src == "ECAR":
-        return parse_ecar(raw)
+        return parse_ecar(raw, parsed_obj=pre_parsed if isinstance(pre_parsed, dict) else None)
     if src in {"WINDOWS_SYSMON", "WINDOWS_SECURITY", "WINDOWS_XML"}:
-        return parse_windows_xml(raw)
+        return parse_windows_xml(
+            raw,
+            pre_extracted=pre_parsed if isinstance(pre_parsed, tuple) else None,
+        )
     if src.startswith("ZEEK_"):
-        return parse_zeek(raw)
+        return parse_zeek(raw, parsed_obj=pre_parsed if isinstance(pre_parsed, dict) else None)
     if src == "SYSLOG":
         return parse_syslog(raw)
     if src == "BASH_HISTORY":
@@ -53,6 +63,16 @@ def parse_record(raw: RawRecord) -> list[ObservationCandidate]:
             warnings=[f"unknown_source:{src}"],
         )
     ]
+
+
+def iter_parsed_file_records(
+    filepath: str,
+    disk_path: Path,
+    pos_map: dict[int, tuple[str, ...]],
+) -> Iterator[tuple[RawRecord, list[ObservationCandidate]]]:
+    """单遍流式读取并语义解析单个日志文件（消除 XML 二次解析与 JSONL 二次 json.loads）。"""
+    for raw, pre_parsed in iter_records_with_parsed(filepath, disk_path, pos_map):
+        yield raw, parse_record(raw, pre_parsed=pre_parsed)
 
 
 @dataclass
@@ -102,9 +122,10 @@ def parse_scenario_report(
     obs_count = 0
 
     for fp in idx.indexed_files:
-        for raw in iter_records(fp, idx):
+        disk_path = idx.resolve_disk_path(fp)
+        pos_map = idx.get_file_positions(fp)
+        for _raw, candidates in iter_parsed_file_records(fp, disk_path, pos_map):
             raw_count += 1
-            candidates = parse_record(raw)
             for cand in candidates:
                 obs_count += 1
                 by_source[cand.source] += 1
@@ -140,6 +161,7 @@ def parse_scenario_report(
 
 __all__ = [
     "ParseReport",
+    "iter_parsed_file_records",
     "parse_bash_history",
     "parse_ecar",
     "parse_record",
@@ -147,5 +169,6 @@ __all__ = [
     "parse_syslog",
     "parse_web_access",
     "parse_windows_xml",
+    "parse_windows_xml_fields",
     "parse_zeek",
 ]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from submission_agent.provenance.ingestion.reader import RawRecord
+from submission_agent.provenance.ingestion.reader import RawRecord, extract_xml_event_fields
 from submission_agent.provenance.normalization.fields import (
     clean_str,
     infer_host_from_filepath,
@@ -37,46 +37,14 @@ def _local_tag(tag: str) -> str:
 
 def _extract_event_fields(elem: ET.Element) -> tuple[dict[str, Any], dict[str, Any]]:
     """提取 <System> 和 <EventData> 字段；重复 <Data Name> 保留列表。"""
-    system_info: dict[str, Any] = {}
-    event_data: dict[str, Any] = {}
-
-    for child in elem:
-        cname = _local_tag(child.tag)
-        if cname == "System":
-            for s in child:
-                sname = _local_tag(s.tag)
-                if sname == "Provider":
-                    system_info["provider_name"] = s.attrib.get("Name")
-                    system_info["provider_guid"] = s.attrib.get("Guid")
-                elif sname == "TimeCreated":
-                    system_info["system_time"] = s.attrib.get("SystemTime")
-                elif sname == "Execution":
-                    # XML System/Execution 的 PID 是日志记录器 PID，不是行为进程
-                    system_info["logger_pid"] = parse_pid(s.attrib.get("ProcessID"))
-                    system_info["logger_tid"] = parse_pid(s.attrib.get("ThreadID"))
-                elif sname == "Security":
-                    system_info["logger_user_sid"] = normalize_sid(s.attrib.get("UserID"))
-                elif sname in {"EventID", "Version", "Level", "Task", "Opcode", "EventRecordID", "Channel", "Computer"}:
-                    system_info[sname] = (s.text or "").strip()
-        elif cname == "EventData":
-            for d in child:
-                if _local_tag(d.tag) != "Data":
-                    continue
-                name = d.attrib.get("Name")
-                val = d.text if d.text is not None else ""
-                if not name:
-                    event_data.setdefault("_unnamed", []).append(val)
-                    continue
-                if name in event_data:
-                    existing = event_data[name]
-                    if isinstance(existing, list):
-                        existing.append(val)
-                    else:
-                        event_data[name] = [existing, val]
-                else:
-                    event_data[name] = val
-
-    return system_info, event_data
+    sys_info, ed = extract_xml_event_fields(elem)
+    if "logger_pid" in sys_info:
+        sys_info["logger_pid"] = parse_pid(sys_info.get("logger_pid"))
+    if "logger_tid" in sys_info:
+        sys_info["logger_tid"] = parse_pid(sys_info.get("logger_tid"))
+    if "logger_user_sid" in sys_info:
+        sys_info["logger_user_sid"] = normalize_sid(sys_info.get("logger_user_sid"))
+    return sys_info, ed
 
 
 def _get_ci(data: dict[str, Any], *names: str) -> Any:
@@ -167,28 +135,53 @@ def _parse_sysmon_dns_results(raw_results: str | None) -> list[tuple[str, str]]:
     return targets
 
 
-def parse_windows_xml(raw: RawRecord) -> list[ObservationCandidate]:
+def parse_windows_xml(
+    raw: RawRecord,
+    *,
+    pre_extracted: tuple[dict[str, Any], dict[str, Any]] | None = None,
+) -> list[ObservationCandidate]:
     """解析单条 Windows Event XML（Sysmon 或 Security）为 ObservationCandidate 列表。"""
     pids = list(raw.physical_ids)
     dir_host = infer_host_from_filepath(raw.filepath)
     source = raw.source if raw.source in {"WINDOWS_SYSMON", "WINDOWS_SECURITY"} else "WINDOWS_XML"
 
-    try:
-        elem = ET.fromstring(raw.raw_text)
-    except ET.ParseError as exc:
-        return [
-            ObservationCandidate(
-                source=source,
-                relation="PARSE_ERROR",
-                host_key=dir_host,
-                attributes={"parse_error": str(exc)},
-                physical_ids=pids,
-                parse_status="ERROR",
-                warnings=[f"xml parse error: {exc}"],
-            )
-        ]
+    if pre_extracted is not None:
+        sys_info, ed = pre_extracted
+    else:
+        try:
+            elem = ET.fromstring(raw.raw_text)
+        except ET.ParseError as exc:
+            return [
+                ObservationCandidate(
+                    source=source,
+                    relation="PARSE_ERROR",
+                    host_key=dir_host,
+                    attributes={"parse_error": str(exc)},
+                    physical_ids=pids,
+                    parse_status="ERROR",
+                    warnings=[f"xml parse error: {exc}"],
+                )
+            ]
 
-    sys_info, ed = _extract_event_fields(elem)
+        sys_info, ed = _extract_event_fields(elem)
+    return parse_windows_xml_fields(
+        sys_info,
+        ed,
+        dir_host=dir_host,
+        source=source,
+        pids=pids,
+    )
+
+
+def parse_windows_xml_fields(
+    sys_info: dict[str, Any],
+    ed: dict[str, Any],
+    *,
+    dir_host: str | None,
+    source: str,
+    pids: list[str],
+) -> list[ObservationCandidate]:
+    """由已提取的 <System>/<EventData> 字典构建 ObservationCandidate 列表（供单遍流式解析复用）。"""
     warnings: list[str] = []
 
     channel = clean_str(sys_info.get("Channel")) or ""
@@ -221,8 +214,8 @@ def parse_windows_xml(raw: RawRecord) -> list[ObservationCandidate]:
         "channel": channel or None,
         "event_id": event_id,
         "event_record_id": event_record_id,
-        "logger_pid": sys_info.get("logger_pid"),
-        "logger_tid": sys_info.get("logger_tid"),
+        "logger_pid": parse_pid(sys_info.get("logger_pid")),
+        "logger_tid": parse_pid(sys_info.get("logger_tid")),
     }
     context = {k: v for k, v in context.items() if v is not None}
 

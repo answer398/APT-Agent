@@ -26,6 +26,13 @@ class StorageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     batch_size: int = Field(default=5000, ge=100, le=100000)
     busy_timeout_ms: int = Field(default=5000, ge=100, le=60000)
+    ingest_workers: int = Field(default=0, ge=0, le=16)
+
+    def resolved_ingest_workers(self) -> int:
+        """返回阶段 1 文件级并发解析 worker 数（0 表示自动按 min(4, cpu_count) 确定）。"""
+        if self.ingest_workers > 0:
+            return self.ingest_workers
+        return min(4, os.cpu_count() or 2)
 
 
 class NormalizationConfig(BaseModel):

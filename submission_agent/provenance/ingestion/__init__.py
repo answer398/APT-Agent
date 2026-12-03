@@ -23,9 +23,11 @@ from submission_agent.provenance.ingestion.inspector import (
 from submission_agent.provenance.ingestion.reader import (
     RawRecord,
     StreamReadError,
+    extract_xml_event_fields,
     infer_format,
     infer_source,
     iter_records,
+    iter_records_with_parsed,
     lookup_raw_record,
 )
 
@@ -41,11 +43,13 @@ __all__ = [
     "ScenarioIndex",
     "StreamReadError",
     "discover_data_files",
+    "extract_xml_event_fields",
     "infer_format",
     "infer_source",
     "inspect_scenario",
     "is_ignored_path",
     "iter_records",
+    "iter_records_with_parsed",
     "load_scenario_index",
     "lookup_raw_record",
     "normalize_index_filepath",

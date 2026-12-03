@@ -63,7 +63,11 @@ def _flow_hint(
     return hint
 
 
-def parse_zeek(raw: RawRecord) -> list[ObservationCandidate]:
+def parse_zeek(
+    raw: RawRecord,
+    *,
+    parsed_obj: dict[str, Any] | None = None,
+) -> list[ObservationCandidate]:
     """解析单条 Zeek JSONL 记录（10 类来源）。"""
     pids = list(raw.physical_ids)
     sensor = infer_host_from_filepath(raw.filepath)
@@ -83,21 +87,24 @@ def parse_zeek(raw: RawRecord) -> list[ObservationCandidate]:
             )
         ]
 
-    try:
-        obj = json.loads(raw.raw_text)
-    except json.JSONDecodeError as exc:
-        return [
-            ObservationCandidate(
-                source=source,
-                relation="PARSE_ERROR",
-                host_key=None,
-                context={"sensor": sensor},
-                attributes={"parse_error": str(exc)},
-                physical_ids=pids,
-                parse_status="ERROR",
-                warnings=[f"json decode error: {exc.msg}"],
-            )
-        ]
+    if parsed_obj is not None:
+        obj: Any = parsed_obj
+    else:
+        try:
+            obj = json.loads(raw.raw_text)
+        except json.JSONDecodeError as exc:
+            return [
+                ObservationCandidate(
+                    source=source,
+                    relation="PARSE_ERROR",
+                    host_key=None,
+                    context={"sensor": sensor},
+                    attributes={"parse_error": str(exc)},
+                    physical_ids=pids,
+                    parse_status="ERROR",
+                    warnings=[f"json decode error: {exc.msg}"],
+                )
+            ]
 
     if not isinstance(obj, dict):
         return [
