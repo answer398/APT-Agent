@@ -12,6 +12,7 @@ AuditStatus = Literal["PASS", "PARTIAL", "FAILED"]
 AuditAction = Literal[
     "REMOVE_FROM_ATTACK",
     "KEEP_CONTEXT",
+    "PROMOTE_TO_ATTACK",
     "REQUERY",
     "RESEED",
     "ACCEPT",

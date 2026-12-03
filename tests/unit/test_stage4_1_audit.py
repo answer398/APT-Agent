@@ -131,7 +131,13 @@ def _new_run(store: RunStore, run_id: str = RUN_ID) -> None:
     )
 
 
-def _seed(store: RunStore, edge_id: int, *, questions: list[str] | None = None) -> tuple[int, list[int]]:
+def _seed(
+    store: RunStore,
+    edge_id: int,
+    *,
+    questions: list[str] | None = None,
+    confirm_attack: bool = False,
+) -> tuple[int, list[int]]:
     graph_id, task_ids = store.commit_seed_decision(
         run_id=RUN_ID,
         edge_id=edge_id,
@@ -148,6 +154,15 @@ def _seed(store: RunStore, edge_id: int, *, questions: list[str] | None = None) 
         create_trace_tasks=True,
     )
     assert graph_id is not None
+    if confirm_attack:
+        # 阶段 4.1 确定性审计测试夹具：显式模拟该边已由 Trace/Audit 确认为 ATTACK 成员
+        store.apply_audit_member_role(
+            run_id=RUN_ID,
+            graph_id=graph_id,
+            edge_id=edge_id,
+            new_role="ATTACK",
+            reason="fixture confirmed attack edge",
+        )
     return graph_id, task_ids
 
 
@@ -186,7 +201,7 @@ def _link(source: int, target: int, link_type: str, evidence: list[str], strengt
 
 
 def _populate_problem_graphs(store: RunStore) -> None:
-    g1, tasks1 = _seed(store, 101, questions=["verify the unresolved source"])
+    g1, tasks1 = _seed(store, 101, questions=["verify the unresolved source"], confirm_attack=True)
     _commit(
         store,
         graph_id=g1,
@@ -202,7 +217,7 @@ def _populate_problem_graphs(store: RunStore) -> None:
         ],
     )
 
-    g2, tasks2 = _seed(store, 107)
+    g2, tasks2 = _seed(store, 107, confirm_attack=True)
     _commit(
         store,
         graph_id=g2,
@@ -211,14 +226,14 @@ def _populate_problem_graphs(store: RunStore) -> None:
         links=[_link(107, 108, "USER_COOCCURRENCE", ["pr-q7-0107"], strength="WEAK")],
     )
 
-    g3, tasks3 = _seed(store, 104)
+    g3, tasks3 = _seed(store, 104, confirm_attack=True)
     _commit(
         store,
         graph_id=g3,
         task_id=tasks3[0],
         members=[{"edge_id": 99999, "role": "ATTACK", "confidence": "HIGH", "reason": "missing edge"}],
     )
-    _seed(store, 109)
+    _seed(store, 109, confirm_attack=True)
     store.update_run_status(RUN_ID, status="PARTIAL", stop_reason="BUDGET_EXHAUSTED")
 
 
@@ -332,7 +347,7 @@ def test_clean_generic_graph_passes_without_tactic_completeness_assumption(tmp_p
 
     with ProvenanceRepository(fact_db) as repo, RunStore(tmp_path / "run.sqlite") as store:
         _new_run(store)
-        graph_id, task_ids = _seed(store, 101)
+        graph_id, task_ids = _seed(store, 101, confirm_attack=True)
         _commit(
             store,
             graph_id=graph_id,

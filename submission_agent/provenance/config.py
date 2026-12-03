@@ -43,7 +43,8 @@ class DetectionWeights(BaseModel):
 
 class DetectionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    feature_version: str = "v1"
+    feature_version: str = "v3"
+    enable_external_kb: bool = True
     pool_limits: dict[str, int] = Field(
         default_factory=lambda: {
             "HIGH_RULE": 50,
@@ -66,6 +67,7 @@ class SeedConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     batch_size: int = Field(default=12, ge=1, le=50)
     max_context_rounds: int = Field(default=2, ge=0, le=10)
+    max_active_graphs: int = Field(default=16, ge=1, le=100)
 
 
 class TraceConfig(BaseModel):
@@ -77,6 +79,7 @@ class TraceConfig(BaseModel):
     weak_window_seconds: int = Field(default=300, ge=1)
     max_tasks: int = Field(default=200, ge=1)
     stagnation_rounds: int = Field(default=2, ge=1)
+    core_graph_depth_quota: int = Field(default=4, ge=1, le=20)
 
     @model_validator(mode="after")
     def _check_depth(self) -> TraceConfig:
@@ -91,6 +94,8 @@ class AuditConfig(BaseModel):
     raw_max_bytes: int = Field(default=4 * 1024 * 1024, ge=1024, le=16 * 1024 * 1024)
     max_evidence_per_edge: int = Field(default=1000, ge=1, le=100000)
     max_coverage_candidates: int = Field(default=5000, ge=1, le=100000)
+    graphs_per_batch: int = Field(default=12, ge=1, le=50)
+    max_batches_per_round: int = Field(default=6, ge=1, le=20)
 
 
 class ExportConfig(BaseModel):

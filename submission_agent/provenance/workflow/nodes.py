@@ -96,6 +96,7 @@ class WorkflowRuntime:
                 config=self.config,
                 run_id=self.run_id,
                 feature_version=self.feature_version,
+                valid_physical_ids=self.valid_physical_ids,
             )
         return self._audit_agent
 
@@ -450,18 +451,43 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         task = rt.get_state_manager().pop_next_task()
         if task is None:
             # 溯源队列自然清空：尝试一次子图合并核验（若仍有预算）
+            prev_stats = dict(state.get("stats") or {})
+            updated_stats = prev_stats
             if remaining > 0 and not rt.deadline_exceeded():
                 before_calls = trace_sum.model_calls
+                before_pt = trace_sum.prompt_tokens
+                before_ct = trace_sum.completion_tokens
+                before_rt = trace_sum.reasoning_tokens
+                before_cost = trace_sum.cost_cny
                 rt.get_trace_agent().verify_and_apply_merges(
                     trace_sum,
                     scenario_deadline=rt.scenario_deadline,
                     scenario_cost_cap=rt.scenario_cost_cap,
                 )
-                remaining = max(0, remaining - (trace_sum.model_calls - before_calls))
+                used_calls = trace_sum.model_calls - before_calls
+                remaining = max(0, remaining - used_calls)
+                if used_calls > 0:
+                    updated_stats = {
+                        **prev_stats,
+                        "trace_model_calls": int(prev_stats.get("trace_model_calls", 0)) + used_calls,
+                        "prompt_tokens": int(prev_stats.get("prompt_tokens", 0)) + (trace_sum.prompt_tokens - before_pt),
+                        "completion_tokens": int(prev_stats.get("completion_tokens", 0))
+                        + (trace_sum.completion_tokens - before_ct),
+                        "reasoning_tokens": int(prev_stats.get("reasoning_tokens", 0))
+                        + (trace_sum.reasoning_tokens - before_rt),
+                        "cost_cny": round(float(prev_stats.get("cost_cny", 0.0)) + (trace_sum.cost_cny - before_cost), 6),
+                        "usage_complete": bool(prev_stats.get("usage_complete", True)) and trace_sum.usage_complete,
+                    }
+                    trace_sum.model_calls = before_calls
+                    trace_sum.prompt_tokens = before_pt
+                    trace_sum.completion_tokens = before_ct
+                    trace_sum.reasoning_tokens = before_rt
+                    trace_sum.cost_cny = before_cost
             return {
                 "phase": "pop_trace_task",
                 "current_task_id": None,
                 "remaining_calls": remaining,
+                "stats": updated_stats,
                 "next_route": "audit",
             }
 
@@ -541,11 +567,16 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             {c.edge_id for c in prompt_candidates}
             | set(graph_summary["attack_edge_ids"])
             | set(graph_summary["context_edge_ids"])
+            | set(graph_summary.get("defer_edge_ids") or [])
             | {anchor_eid}
         )
 
         t_tr = time.monotonic()
         before_calls = trace_sum.model_calls
+        before_pt = trace_sum.prompt_tokens
+        before_ct = trace_sum.completion_tokens
+        before_rt = trace_sum.reasoning_tokens
+        before_cost = trace_sum.cost_cny
         parsed, ok, err = rt.get_trace_agent()._call_trace_model_with_repair(
             task=task,
             anchor_edge=anchor_edge,
@@ -560,11 +591,27 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         rt.stage_seconds["trace"] = round(rt.stage_seconds.get("trace", 0.0) + (time.monotonic() - t_tr), 4)
         used_calls = trace_sum.model_calls - before_calls
         remaining = max(0, int(state.get("remaining_calls", 0)) - used_calls)
+        prev_stats = dict(state.get("stats") or {})
+        updated_stats = {
+            **prev_stats,
+            "trace_model_calls": int(prev_stats.get("trace_model_calls", 0)) + used_calls,
+            "prompt_tokens": int(prev_stats.get("prompt_tokens", 0)) + (trace_sum.prompt_tokens - before_pt),
+            "completion_tokens": int(prev_stats.get("completion_tokens", 0)) + (trace_sum.completion_tokens - before_ct),
+            "reasoning_tokens": int(prev_stats.get("reasoning_tokens", 0)) + (trace_sum.reasoning_tokens - before_rt),
+            "cost_cny": round(float(prev_stats.get("cost_cny", 0.0)) + (trace_sum.cost_cny - before_cost), 6),
+            "usage_complete": bool(prev_stats.get("usage_complete", True)) and trace_sum.usage_complete,
+        }
+        trace_sum.model_calls = before_calls
+        trace_sum.prompt_tokens = before_pt
+        trace_sum.completion_tokens = before_ct
+        trace_sum.reasoning_tokens = before_rt
+        trace_sum.cost_cny = before_cost
 
         if not ok or parsed is None:
             return {
                 "phase": "trace_agent",
                 "remaining_calls": remaining,
+                "stats": updated_stats,
                 "trace_step_output": {
                     "status": "FAILED",
                     "error": err or "model_failed",
@@ -574,6 +621,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         return {
             "phase": "trace_agent",
             "remaining_calls": remaining,
+            "stats": updated_stats,
             "trace_step_output": {
                 "status": "OK",
                 "query_id": retrieval.query_id,
@@ -798,6 +846,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
                 "summary": record.summary,
                 "removed_from_attack": apply_res.removed_from_attack,
                 "kept_as_context": apply_res.kept_as_context,
+                "promoted_to_attack": apply_res.promoted_to_attack,
                 "marked_unresolved": apply_res.marked_unresolved,
                 "accepted_issues": apply_res.accepted_issues,
                 "requery_enqueued": apply_res.requery_enqueued,
@@ -817,9 +866,10 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         requery_enqueued = int(out.get("requery_enqueued", 0))
         removed = int(out.get("removed_from_attack", 0))
         kept_ctx = int(out.get("kept_as_context", 0))
+        promoted = int(out.get("promoted_to_attack", 0))
 
-        # 若审计修改了图成员角色，失效缓存使导出阶段重新执行确定性硬校验
-        if removed > 0 or kept_ctx > 0:
+        # 若审计修改了图成员角色（删边、降级上下文或晋升攻击），失效缓存使导出阶段重新执行确定性硬校验
+        if removed > 0 or kept_ctx > 0 or promoted > 0:
             rt.last_audit_report = None
 
         can_feedback = (
@@ -834,13 +884,18 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
         max_trace_steps = int(state.get("max_trace_steps", rt.max_trace_steps))
         steps_done = int(state.get("trace_steps_done", 0))
 
-        if can_feedback and reseed_reqs:
-            next_route = "seed"
-            pending_reseeds = reseed_reqs
-        elif can_feedback and requery_enqueued > 0:
-            next_route = "trace"
-            if steps_done >= max_trace_steps:
-                max_trace_steps = steps_done + min(requery_enqueued, 4)
+        # C3-0: 无论本轮是 RESEED、REQUERY 还是两者同时触发，均同步为后续追踪留出受控步数增量，
+        # 避免 RESEED 吞掉 REQUERY 步数扩容导致回跳后在 pop_trace_task 立即空转折返 Audit。
+        if can_feedback and (reseed_reqs or requery_enqueued > 0):
+            needed_extra = min(requery_enqueued + len(reseed_reqs) * 2, 8)
+            remaining_step_budget = max(0, max_trace_steps - steps_done)
+            if remaining_step_budget < needed_extra:
+                max_trace_steps = steps_done + needed_extra
+            if reseed_reqs:
+                next_route = "seed"
+                pending_reseeds = reseed_reqs
+            else:
+                next_route = "trace"
 
         history = list(state.get("audit_history") or [])
         history.append(
@@ -849,6 +904,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
                 "status": out.get("status", "PARTIAL"),
                 "removed_from_attack": removed,
                 "kept_as_context": kept_ctx,
+                "promoted_to_attack": promoted,
                 "requery_enqueued": requery_enqueued,
                 "reseed_queued": len(pending_reseeds),
                 "next_route": next_route,
@@ -858,6 +914,8 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
 
         audit_status = str(out.get("status") or state.get("audit_status") or "PARTIAL")
         stop_reason = state.get("stop_reason")
+        if next_route in ("seed", "trace") and stop_reason == "MAX_TRACE_STEPS_REACHED":
+            stop_reason = None
         if next_route == "export" and not stop_reason and out.get("stop_reason") not in (None, "COMPLETE"):
             stop_reason = str(out["stop_reason"])
 

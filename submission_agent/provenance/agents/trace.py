@@ -12,7 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from submission_agent.provenance.agents.model_client import ModelClient
-from submission_agent.provenance.config import AppConfig, FIXED_MODEL_NAME, load_config
+from submission_agent.provenance.config import FIXED_MODEL_NAME, AppConfig, load_config
 from submission_agent.provenance.storage.repository import ProvenanceRepository
 from submission_agent.provenance.storage.run_store import RunStore
 from submission_agent.provenance.tracing.models import CausalCandidate, RetrievalResponse
@@ -20,7 +20,6 @@ from submission_agent.provenance.tracing.retrieval import CausalRetriever
 from submission_agent.provenance.tracing.state_manager import (
     CausalLinkInput,
     MemberDecisionInput,
-    MergeProposal,
     NextTaskInput,
     TraceStateManager,
 )
@@ -353,7 +352,12 @@ class TraceAgent:
             return True, None
 
         graph_summary = self._state_mgr.get_graph_summary(graph_id)
-        existing_eids = set(graph_summary["attack_edge_ids"]) | set(graph_summary["context_edge_ids"]) | {anchor_eid}
+        existing_eids = (
+            set(graph_summary["attack_edge_ids"])
+            | set(graph_summary["context_edge_ids"])
+            | set(graph_summary.get("defer_edge_ids") or [])
+            | {anchor_eid}
+        )
         prompt_limit = max(1, min(self._config.trace.prompt_candidate_limit, len(retrieval.items)))
         prompt_candidates = retrieval.items[:prompt_limit]
         candidate_eids = {c.edge_id for c in prompt_candidates}
@@ -497,7 +501,7 @@ class TraceAgent:
             scenario_deadline=scenario_deadline,
             scenario_cost_cap=scenario_cost_cap,
         )
-        summary.model_calls += 1
+        summary.model_calls += int(res.usage.api_calls)
         self._accumulate_usage(summary, res)
         if not res.ok or not res.parsed:
             summary.warnings.append(f"子图合并验证模型调用失败: {res.error}")
@@ -609,8 +613,10 @@ class TraceAgent:
             "anchor_edge": _format_anchor_for_prompt(anchor_edge, self._repo),
             "graph_summary": {
                 "seed_edge_id": graph_summary["seed_edge_id"],
+                "seed_verdict": graph_summary.get("seed_verdict") or "",
                 "attack_edge_ids": graph_summary["attack_edge_ids"][:20],
                 "context_edge_ids": graph_summary["context_edge_ids"][:20],
+                "defer_edge_ids": (graph_summary.get("defer_edge_ids") or [])[:20],
                 "open_questions": graph_summary["open_questions"][:6],
             },
             "candidates": [_format_candidate_for_prompt(c) for c in prompt_candidates],
@@ -630,7 +636,7 @@ class TraceAgent:
                 scenario_deadline=scenario_deadline,
                 scenario_cost_cap=scenario_cost_cap,
             )
-            summary.model_calls += 1
+            summary.model_calls += int(res.usage.api_calls)
             self._accumulate_usage(summary, res)
 
             if not res.ok or not res.parsed:

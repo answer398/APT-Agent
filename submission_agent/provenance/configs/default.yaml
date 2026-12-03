@@ -11,7 +11,8 @@ normalization:
   allow_ambiguous_merge: false
 
 detection:
-  feature_version: v1
+  feature_version: v3
+  enable_external_kb: true
   pool_limits:
     HIGH_RULE: 50
     EXECUTION: 50
@@ -32,6 +33,7 @@ detection:
 seed:
   batch_size: 8
   max_context_rounds: 2
+  max_active_graphs: 16
 
 trace:
   initial_depth: 3
@@ -41,12 +43,15 @@ trace:
   weak_window_seconds: 300
   max_tasks: 200
   stagnation_rounds: 2
+  core_graph_depth_quota: 4
 
 audit:
   max_feedback_rounds: 2
   raw_max_bytes: 4194304
   max_evidence_per_edge: 1000
   max_coverage_candidates: 5000
+  graphs_per_batch: 12
+  max_batches_per_round: 6
 
 export:
   ta_evidence_limit: 3

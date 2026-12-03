@@ -14,10 +14,160 @@ from pathlib import Path
 from typing import Any
 
 from submission_agent.provenance.config import DetectionWeights
+from submission_agent.provenance.detection.external_kb import load_external_rule_engine
+from submission_agent.provenance.detection.matchers import _classify_anomalous_cert
+from submission_agent.provenance.normalization.fields import (
+    decode_command_line,
+    is_benign_readonly_ps_command,
+)
 from submission_agent.provenance.storage.db import open_readonly_connection
 
 MIN_COHORT_SUPPORT = 10
 MIN_NUMERIC_SUPPORT = 10
+
+_RFC5737_TEST_NETS = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+)
+
+_TRUSTED_SYS_DIR_MARKERS = (
+    "\\windows\\system32\\",
+    "\\windows\\syswow64\\",
+    "\\windows\\winsxs\\",
+    "\\windows\\microsoft.net\\",
+    "\\windows\\assembly\\",
+    "\\program files\\",
+    "\\program files (x86)\\",
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/lib/",
+    "/lib64/",
+)
+_TRUSTED_BIN_DIR_MARKERS = (
+    "\\windows\\system32\\",
+    "\\windows\\syswow64\\",
+    "/usr/bin/",
+    "/bin/",
+    "/usr/sbin/",
+    "/sbin/",
+)
+_NONSTANDARD_EXEC_MARKERS = (
+    "\\downloads\\",
+    "\\desktop\\",
+    "\\users\\public\\",
+    "\\windows\\temp\\",
+    "\\appdata\\local\\temp\\",
+    "\\appdata\\roaming\\",
+    "/tmp/",
+    "/dev/shm/",
+    "/var/tmp/",
+    "/run/shm/",
+    "/usr/local/bin/",
+    "/usr/local/sbin/",
+    "/opt/",
+    "/home/",
+    "/root/",
+)
+_BENIGN_USER_APP_EXCLUSIONS = (
+    "\\google\\chrome\\",
+    "\\microsoft\\edge\\",
+    "\\microsoft\\onedrive\\",
+    "\\microsoft\\teams\\",
+    "\\mozilla firefox\\",
+    "\\zoom\\bin\\",
+)
+_SCRIPT_INTERPRETER_BASES = frozenset(
+    {
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "python",
+        "python3",
+        "python.exe",
+        "perl",
+        "ruby",
+        "php",
+    }
+)
+_EXECUTABLE_FILE_SUFFIXES = (
+    ".exe",
+    ".dll",
+    ".sys",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".vbs",
+    ".js",
+    ".hta",
+    ".scr",
+    ".jar",
+    ".sh",
+    ".so",
+    ".elf",
+    ".php",
+    ".jsp",
+    ".aspx",
+)
+_STANDARD_OUTBOUND_PORTS = frozenset({25, 53, 80, 123, 443, 465, 587})
+_AMBIENT_BACKGROUND_RELATIONS = frozenset(
+    {
+        "READ_FILE",
+        "SESSION_LOCK",
+        "SESSION_UNLOCK",
+        "FLOW_ALLOWED",
+        "DNS_RESOLVE",
+        "IP_LEASE",
+        "CERT_STATUS",
+        "LOGOUT",
+        "TERMINATE",
+        "PRIVILEGE_ASSIGNED",
+        "CREDENTIAL_VALIDATION",
+    }
+)
+_CLUSTER_ACTIVE_RELATIONS = frozenset(
+    {
+        "SPAWN",
+        "EXEC_COMMAND_OBSERVED",
+        "CREATE_FILE",
+        "WRITE_FILE",
+        "DELETE_FILE",
+        "LOAD_MODULE",
+        "MODIFY_REGISTRY",
+        "OPEN_PROCESS",
+        "REMOTE_THREAD_CREATE",
+        "CONNECT",
+        "CONNECT_ATTEMPT",
+        "NETWORK_CONNECT",
+        "DNS_QUERY",
+        "TLS_HANDSHAKE",
+        "CERT_OBSERVED",
+        "HTTP_REQUEST",
+        "HTTP_REQUEST_OBSERVED",
+        "TRANSFER_FILE",
+        "PE_OBSERVED",
+        "SMTP_MESSAGE",
+        "LOGIN",
+        "LOGIN_FAILED",
+        "AUTH_FAILURE",
+        "EXPLICIT_CREDENTIAL_USE",
+        "SERVICE_TICKET",
+        "KERBEROS_TGT",
+    }
+)
+_HIGH_RISK_CLI_RE = re.compile(
+    r"""(?:\biex\b|invoke-expression|downloadstring|downloadfile|webclient|frombase64string|bypass.*hidden|hidden.*bypass|base64\s+(?:-d|--decode)|curl\s+.*\|\s*(?:ba|da|z)?sh|wget\s+.*\|\s*(?:ba|da|z)?sh|/dev/tcp/|certutil.*-urlcache|bitsadmin.*/transfer|vssadmin\s+delete|wevtutil\s+cl|mimikatz|sekurlsa|lsass|comsvcs\.dll|schtasks\s+/create|chmod\s+\+x\s+/|authorized_keys|/etc/ld\.so\.preload)""",
+    re.IGNORECASE,
+)
+_INLINE_PS_CMD_RE = re.compile(r"""(?:^|\s)-(?:command|c)\s+(.+)$""", re.IGNORECASE)
+_HIDDEN_DOTFILE_RE = re.compile(r"(?:^|/)\.[^/]+$")
 
 _HEX_OR_UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}",
@@ -110,6 +260,8 @@ def _ip_category(ip_str: str | None) -> str:
         ip = ipaddress.ip_address(ip_str.strip())
     except ValueError:
         return "invalid_ip"
+    if isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _RFC5737_TEST_NETS):
+        return "public"
     if ip.is_loopback:
         return "loopback"
     if ip.is_private or ip.is_link_local:
@@ -166,7 +318,12 @@ def build_behavior_signature(
         return f"TERMINATE|{host_role}|{_basename(subject_name)}"
     if relation == "LOAD_MODULE":
         signed = edge_attrs.get("signed")
-        s_tag = "signed" if signed is True else ("unsigned" if signed is False else "sign_unk")
+        s_low = str(signed).strip().lower() if signed is not None else ""
+        s_tag = (
+            "signed"
+            if (signed is True or s_low == "true")
+            else ("unsigned" if (signed is False or s_low == "false") else "sign_unk")
+        )
         return f"LOAD_MODULE|{host_role}|{_basename(subject_name)}|{_template_path(object_name)}|{s_tag}"
     if relation in ("CREATE_FILE", "WRITE_FILE", "READ_FILE", "DELETE_FILE"):
         return f"{relation}|{host_role}|{_basename(subject_name)}|{_template_path(object_name)}"
@@ -176,9 +333,14 @@ def build_behavior_signature(
         access = str(edge_attrs.get("granted_access") or "na").lower()
         return f"{relation}|{host_role}|{_basename(subject_name)}->{_basename(object_name)}|{access}"
     if relation in ("CONNECT", "CONNECT_ATTEMPT", "FLOW_ALLOWED", "NETWORK_CONNECT"):
-        dst_ip = edge_attrs.get("dst_ip") or object_attrs.get("dst_ip") or object_attrs.get("ip")
-        dst_port = edge_attrs.get("dst_port") or object_attrs.get("dst_port") or object_attrs.get("port")
-        proto = str(edge_attrs.get("proto") or object_attrs.get("proto") or "unk").lower()
+        flow_sub = edge_attrs.get("flow") if isinstance(edge_attrs.get("flow"), dict) else {}
+        dst_ip = edge_attrs.get("dst_ip") or flow_sub.get("dst_ip") or object_attrs.get("dst_ip") or object_attrs.get("ip")
+        dst_port = edge_attrs.get("dst_port")
+        if dst_port is None:
+            dst_port = flow_sub.get("dst_port")
+        if dst_port is None:
+            dst_port = object_attrs.get("dst_port") if object_attrs.get("dst_port") is not None else object_attrs.get("port")
+        proto = str(edge_attrs.get("proto") or flow_sub.get("proto") or object_attrs.get("proto") or "unk").lower()
         subj_label = _basename(subject_name) if subject_type == "PROCESS" else subject_type.lower()
         svc = edge_attrs.get("service") or f"{dst_port if dst_port is not None else '*'}/{proto}"
         return f"{relation}|{host_role}|{subj_label}|{_ip_category(dst_ip)}:{svc}|{outcome}"
@@ -326,6 +488,186 @@ def _compute_rule_score(effective_severities: list[float]) -> float:
     max_sev = float(max(effective_severities))
     extra = min(len(effective_severities) - 1, 3)
     return round(min(100.0, max_sev + extra * 5.0), 2)
+
+
+def _shannon_entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    n = float(len(text))
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _is_in_markers(path_low: str, markers: tuple[str, ...]) -> bool:
+    return any(m in path_low for m in markers)
+
+
+def _compute_semantic_prior(
+    *,
+    relation: str,
+    subject_type: str,
+    subject_name: str | None,
+    object_type: str,
+    object_name: str | None,
+    object_attrs: dict[str, Any],
+    edge_attrs: dict[str, Any],
+    benign_domains: frozenset[str],
+) -> tuple[float, float, list[str], bool]:
+    """计算通用行为语义先验：(boost_pts, benign_multiplier, reasons, is_benign_demoted)。
+
+    完全基于操作系统/网络协议通用先验，绝不针对任何训练集主机/IOC/样本硬编码。
+    """
+    boost = 0.0
+    mult = 1.0
+    reasons: list[str] = []
+    subj_low = (subject_name or "").lower()
+    obj_low = (object_name or "").lower()
+
+    # 1. 进程执行与命令行语义先验
+    if relation in ("SPAWN", "EXEC_COMMAND_OBSERVED"):
+        cmd = edge_attrs.get("command_line")
+        cmd_s = str(cmd) if isinstance(cmd, str) else ""
+        is_readonly_ps = False
+        if cmd_s:
+            dec = decode_command_line(cmd_s)
+            if dec.has_encoded:
+                if dec.is_benign_readonly:
+                    is_readonly_ps = True
+                    mult = min(mult, 0.40)
+                    reasons.append("benign_readonly_encoded_ps")
+                else:
+                    boost += 14.0
+                    reasons.append("non_benign_encoded_cmd")
+            else:
+                # 检查内联 PowerShell -Command 纯只读运维查询
+                if _basename(object_name if relation == "SPAWN" else subject_name) in ("powershell.exe", "pwsh.exe"):
+                    m_in = _INLINE_PS_CMD_RE.search(cmd_s)
+                    if m_in and is_benign_readonly_ps_command(m_in.group(1).strip().strip("'\"")):
+                        is_readonly_ps = True
+                        mult = min(mult, 0.50)
+                        reasons.append("benign_readonly_inline_ps")
+            eff_cmd = f"{cmd_s}\n{dec.decoded_text}" if (dec.has_encoded and dec.decoded_text) else cmd_s
+            if not is_readonly_ps:
+                if _HIGH_RISK_CLI_RE.search(eff_cmd):
+                    boost += 10.0
+                    reasons.append("high_risk_cli_semantics")
+                elif len(eff_cmd) >= 48 and _shannon_entropy(eff_cmd) >= 4.45:
+                    boost += 6.0
+                    reasons.append("high_entropy_cli")
+
+        if relation == "SPAWN" and obj_low:
+            if _HIDDEN_DOTFILE_RE.search(obj_low.replace("\\", "/")):
+                boost += 12.0
+                reasons.append("hidden_dotfile_exec")
+            elif _is_in_markers(obj_low, _NONSTANDARD_EXEC_MARKERS) and not _is_in_markers(
+                obj_low, _BENIGN_USER_APP_EXCLUSIONS
+            ):
+                boost += 10.0
+                reasons.append("nonstandard_exec_dir")
+            elif (
+                boost == 0.0
+                and not is_readonly_ps
+                and _is_in_markers(subj_low, _TRUSTED_BIN_DIR_MARKERS)
+                and _is_in_markers(obj_low, _TRUSTED_BIN_DIR_MARKERS)
+                and _basename(object_name) not in _SCRIPT_INTERPRETER_BASES
+            ):
+                mult = min(mult, 0.72)
+                reasons.append("trusted_sys_to_sys_spawn")
+
+    # 2. 动态库加载语义先验（区分未签名/非常规路径 vs 系统目录已签名 DLL 长尾）
+    elif relation == "LOAD_MODULE":
+        signed = edge_attrs.get("signed")
+        s_low = str(signed).strip().lower() if signed is not None else ""
+        is_signed_true = signed is True or s_low == "true"
+        is_signed_false = signed is False or s_low == "false"
+        sig_status = str(edge_attrs.get("signature_status") or "").strip().lower()
+        in_trusted = _is_in_markers(obj_low, _TRUSTED_SYS_DIR_MARKERS)
+
+        if sig_status in ("invalid", "untrusted", "expired", "revoked"):
+            boost += 14.0
+            reasons.append("invalid_module_signature")
+        elif is_signed_false and not in_trusted:
+            boost += 12.0
+            reasons.append("unsigned_non_sys_module")
+
+        if _is_in_markers(obj_low, _NONSTANDARD_EXEC_MARKERS) and not _is_in_markers(
+            obj_low, _BENIGN_USER_APP_EXCLUSIONS
+        ):
+            boost += 10.0
+            reasons.append("nonstandard_module_dir")
+        elif boost == 0.0 and in_trusted and (is_signed_true or not is_signed_false):
+            mult = min(mult, 0.55)
+            reasons.append("trusted_system_module_demote")
+
+    # 3. 文件写入/删除语义先验
+    elif relation in ("CREATE_FILE", "WRITE_FILE", "DELETE_FILE"):
+        if obj_low.endswith(_EXECUTABLE_FILE_SUFFIXES):
+            if _is_in_markers(obj_low, _NONSTANDARD_EXEC_MARKERS) and not _is_in_markers(
+                obj_low, _BENIGN_USER_APP_EXCLUSIONS
+            ):
+                boost += 10.0
+                reasons.append("executable_in_nonstandard_dir")
+            else:
+                boost += 5.0
+                reasons.append("executable_file_op")
+
+    # 4. 网络外联 / TLS / 证书 / DNS / HTTP 语义先验
+    elif relation in ("CONNECT", "CONNECT_ATTEMPT", "NETWORK_CONNECT"):
+        flow_sub = edge_attrs.get("flow") if isinstance(edge_attrs.get("flow"), dict) else {}
+        dst_ip = edge_attrs.get("dst_ip") or flow_sub.get("dst_ip") or object_attrs.get("dst_ip") or object_attrs.get("ip")
+        dst_port = edge_attrs.get("dst_port")
+        if dst_port is None:
+            dst_port = flow_sub.get("dst_port")
+        if dst_port is None:
+            dst_port = object_attrs.get("dst_port") if object_attrs.get("dst_port") is not None else object_attrs.get("port")
+        direction = str(edge_attrs.get("direction") or "").lower()
+        if direction != "inbound" and _ip_category(dst_ip) == "public":
+            if isinstance(dst_port, int) and dst_port not in _STANDARD_OUTBOUND_PORTS:
+                boost += 10.0
+                reasons.append("public_nonstandard_port")
+        if subject_type == "PROCESS" and _is_in_markers(subj_low, _NONSTANDARD_EXEC_MARKERS) and not _is_in_markers(
+            subj_low, _BENIGN_USER_APP_EXCLUSIONS
+        ):
+            boost += 10.0
+            reasons.append("nonstandard_proc_outbound")
+
+    elif relation == "TLS_HANDSHAKE":
+        sni = str(edge_attrs.get("server_name") or "").strip().lower().rstrip(".")
+        ver = str(edge_attrs.get("version") or "").strip().lower()
+        if not sni:
+            boost += 12.0
+            reasons.append("missing_sni")
+        elif ver in ("sslv2", "sslv3", "tlsv10", "tlsv11"):
+            boost += 10.0
+            reasons.append("legacy_tls_version")
+        elif benign_domains and _domain_base(sni) in benign_domains:
+            mult = min(mult, 0.60)
+            reasons.append("benign_top_domain")
+
+    elif relation == "CERT_OBSERVED":
+        creasons = _classify_anomalous_cert(edge_attrs)
+        if creasons:
+            boost += 14.0
+            reasons.extend(creasons[:2])
+
+    elif relation in ("DNS_QUERY", "HTTP_REQUEST", "HTTP_REQUEST_OBSERVED"):
+        dom = (
+            object_name
+            if relation == "DNS_QUERY"
+            else edge_attrs.get("host") or object_attrs.get("host")
+        )
+        if isinstance(dom, str) and dom:
+            d_base = _domain_base(dom)
+            if benign_domains and d_base in benign_domains:
+                mult = min(mult, 0.62)
+                reasons.append("benign_top_domain")
+
+    # 5. 常规背景遥测关系温和降权（防孤立背景长尾抢占活跃攻击入口；若命中规则或归属高分簇仍会被提升）
+    if boost == 0.0 and relation in _AMBIENT_BACKGROUND_RELATIONS:
+        mult = min(mult, 0.68)
+        reasons.append("ambient_relation_demote")
+
+    return min(24.0, boost), mult, reasons, (mult < 1.0 and boost == 0.0)
 
 
 def _compute_rank_score(
@@ -489,14 +831,46 @@ def compute_edge_features(
             for eid, pairs in raw_hits_by_edge.items()
         }
 
-        # 3. 加载跨源 edge_links 强关联计数（用于确定性局部组合强度 context_score）
+        # 3. 加载跨源 edge_links 强关联计数与流/文件传输连通分量（用于 context_score 与 flow cluster_score）
         strong_link_count: Counter[int] = Counter()
+        flow_uf_parent: dict[int, int] = {}
+
+        def _uf_find(x: int) -> int:
+            root = x
+            while flow_uf_parent.get(root, root) != root:
+                root = flow_uf_parent[root]
+            cur = x
+            while flow_uf_parent.get(cur, cur) != root:
+                nxt = flow_uf_parent[cur]
+                flow_uf_parent[cur] = root
+                cur = nxt
+            return root
+
+        def _uf_union(a: int, b: int) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                if ra < rb:
+                    flow_uf_parent[rb] = ra
+                else:
+                    flow_uf_parent[ra] = rb
+
         for r in conn.execute(
             "SELECT from_edge_id, to_edge_id, link_type, strength FROM edge_links;"
         ):
-            if r["strength"] == "STRONG" and r["link_type"] != "POSSIBLE_SAME_EVENT":
-                strong_link_count[r["from_edge_id"]] += 1
-                strong_link_count[r["to_edge_id"]] += 1
+            fe, te = int(r["from_edge_id"]), int(r["to_edge_id"])
+            lt = str(r["link_type"] or "")
+            if r["strength"] == "STRONG" and lt != "POSSIBLE_SAME_EVENT":
+                strong_link_count[fe] += 1
+                strong_link_count[te] += 1
+            if lt in ("SAME_FLOW", "SAME_FILE_TRANSFER"):
+                _uf_union(fe, te)
+
+        # 3b. 加载进程父子关系（用于 1 跳进程树聚集打分 cluster_score）
+        proc_parent_map: dict[int, int] = {}
+        for r in conn.execute(
+            "SELECT entity_id, parent_id FROM process_instances WHERE parent_id IS NOT NULL;"
+        ):
+            proc_parent_map[int(r["entity_id"])] = int(r["parent_id"])
 
         # 4. 加载每条边对应的多源佐证计数（用于防重复膨胀后的确凿度上下文）
         ev_count_by_edge: dict[int, int] = {
@@ -517,16 +891,21 @@ def compute_edge_features(
                 interarrival = round(span_sec / (occ - 1), 3)
             group_info_by_edge[r["edge_id"]] = (r["group_id"], occ, interarrival)
 
-        # 6. 单遍扫描全部 Atomic Edges，构造签名、收集 cohort 计数与数值样本
+        ext_engine = load_external_rule_engine()
+        benign_domains: frozenset[str] = ext_engine.benign_domains if ext_engine is not None else frozenset()
+
+        # 6. 单遍扫描全部 Atomic Edges，构造签名、语义先验、收集 cohort 计数与数值样本
         edge_meta_list: list[dict[str, Any]] = []
         cohort_sig_counts: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
         global_rel_sig_counts: dict[str, Counter[str]] = defaultdict(Counter)
         numeric_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
         distinct_dst_by_subject: dict[tuple[str, int], set[int]] = defaultdict(set)
+        session_total_edges: Counter[int] = Counter()
+        flow_id_first_edge: dict[int, int] = {}
 
         cursor = conn.execute(
-            "SELECT e.edge_id, e.relation, e.subject_id, e.object_id, e.host_id, e.outcome, "
-            "       e.attrs_json AS edge_attrs, "
+            "SELECT e.edge_id, e.relation, e.subject_id, e.object_id, e.host_id, e.session_id, e.flow_id, "
+            "       e.start_us, e.outcome, e.attrs_json AS edge_attrs, "
             "       s.type AS subject_type, s.display_name AS subject_name, s.attrs_json AS subject_attrs, "
             "       o.type AS object_type, o.display_name AS object_name, o.attrs_json AS object_attrs "
             "FROM edges e "
@@ -535,8 +914,8 @@ def compute_edge_features(
             "ORDER BY e.edge_id;"
         )
         for r in cursor:
-            eid = r["edge_id"]
-            rel = r["relation"]
+            eid = int(r["edge_id"])
+            rel = str(r["relation"])
             h_role = host_roles.get(r["host_id"], "unknown") if r["host_id"] is not None else "network_sensor"
             eattrs = _decode_json(r["edge_attrs"])
             sattrs = _decode_json(r["subject_attrs"])
@@ -564,16 +943,58 @@ def compute_edge_features(
             if rel in ("CONNECT", "CONNECT_ATTEMPT", "NETWORK_CONNECT", "DNS_QUERY"):
                 distinct_dst_by_subject[(rel, r["subject_id"])].add(r["object_id"])
 
+            sid = r["session_id"]
+            if sid is not None:
+                session_total_edges[int(sid)] += 1
+            fid = r["flow_id"]
+            if fid is not None:
+                fid_int = int(fid)
+                prev_e = flow_id_first_edge.get(fid_int)
+                if prev_e is None:
+                    flow_id_first_edge[fid_int] = eid
+                else:
+                    _uf_union(prev_e, eid)
+
+            sem_boost, sem_mult, sem_reasons, sem_demoted = _compute_semantic_prior(
+                relation=rel,
+                subject_type=r["subject_type"],
+                subject_name=r["subject_name"],
+                object_type=r["object_type"],
+                object_name=r["object_name"],
+                object_attrs=oattrs,
+                edge_attrs=eattrs,
+                benign_domains=benign_domains,
+            )
+
+            # 归属的活跃进程实体 ID（用于实体/进程树聚集打分：SPAWN 同时关联父子进程）
+            actor_proc_id: int | None = None
+            child_proc_id: int | None = None
+            if r["subject_type"] == "PROCESS":
+                actor_proc_id = int(r["subject_id"])
+            if rel == "SPAWN" and r["object_type"] == "PROCESS":
+                child_proc_id = int(r["object_id"])
+
             edge_meta_list.append(
                 {
                     "edge_id": eid,
                     "relation": rel,
+                    "host_id": r["host_id"],
                     "host_role": h_role,
-                    "subject_id": r["subject_id"],
+                    "subject_id": int(r["subject_id"]),
+                    "object_id": int(r["object_id"]),
+                    "session_id": int(sid) if sid is not None else None,
+                    "flow_id": int(fid) if fid is not None else None,
+                    "start_us": r["start_us"],
+                    "actor_proc_id": actor_proc_id,
+                    "child_proc_id": child_proc_id,
                     "subject_name": r["subject_name"],
                     "object_name": r["object_name"],
                     "signature": sig,
                     "numeric": num_vals,
+                    "sem_boost": sem_boost,
+                    "sem_mult": sem_mult,
+                    "sem_reasons": sem_reasons,
+                    "sem_demoted": sem_demoted,
                 }
             )
     finally:
@@ -627,18 +1048,30 @@ def compute_edge_features(
         if st is not None:
             robust_stats_map[key] = st
 
-    # 9. 组装每条边的特征与综合评分
-    db_rows: list[tuple[str, int, float, float, float, float, str]] = []
-    rel_edge_counts: Counter[str] = Counter()
-    rel_low_support: Counter[str] = Counter()
-    rel_rule_hits: Counter[str] = Counter()
-    rel_rank_sum: dict[str, float] = defaultdict(float)
-    rel_rank_max: dict[str, float] = defaultdict(float)
-    top_candidates_by_rel: dict[str, list[dict[str, Any]]] = defaultdict(list)
-
+    # 9. 第一遍特征评估：计算语义先验调整后的稀有度与规则分，并收集实体/会话/流/主机时间窗二阶聚集统计
     total_rule_hit_edges = 0
     total_low_support_edges = 0
     total_numeric_anomaly_edges = 0
+
+    proc_anom_sigs: dict[int, set[str]] = defaultdict(set)
+    proc_anom_rels: dict[int, set[str]] = defaultdict(set)
+    proc_rule_hits: Counter[int] = Counter()
+    proc_max_rule: dict[int, float] = defaultdict(float)
+
+    sess_anom_sigs: dict[int, set[str]] = defaultdict(set)
+    sess_anom_rels: dict[int, set[str]] = defaultdict(set)
+    sess_rule_hits: Counter[int] = Counter()
+    sess_max_rule: dict[int, float] = defaultdict(float)
+
+    flow_anom_sigs: dict[int, set[str]] = defaultdict(set)
+    flow_anom_rels: dict[int, set[str]] = defaultdict(set)
+    flow_rule_hits: Counter[int] = Counter()
+    flow_max_rule: dict[int, float] = defaultdict(float)
+
+    host_win_anom_sigs: dict[tuple[int, int], set[str]] = defaultdict(set)
+    host_win_anom_rels: dict[tuple[int, int], set[str]] = defaultdict(set)
+
+    pass1_records: list[dict[str, Any]] = []
 
     for item in edge_meta_list:
         eid: int = item["edge_id"]
@@ -664,7 +1097,6 @@ def compute_edge_features(
         sig_rarity_pct: float | None = None if (low_sup and not pct_map) else pct_map.get(sig)
         if low_sup:
             total_low_support_edges += 1
-            rel_low_support[rel] += 1
 
         # 9.2 数值异常特征（MAD）
         num_anomalies: dict[str, float] = {}
@@ -680,42 +1112,252 @@ def compute_edge_features(
         if max_num_anomaly is not None and max_num_anomaly >= 70.0:
             total_numeric_anomaly_edges += 1
 
-        # 合并签名稀有度与数值异常为 rarity_score（保持缺失语义，无有效特征时为 None）
-        if sig_rarity_pct is not None and max_num_anomaly is not None:
-            eff_rarity: float | None = round(max(sig_rarity_pct, 0.7 * sig_rarity_pct + 0.3 * max_num_anomaly), 2)
-        elif sig_rarity_pct is not None:
-            eff_rarity = sig_rarity_pct
-        elif max_num_anomaly is not None:
-            eff_rarity = max_num_anomaly
-        else:
-            eff_rarity = None
-
         # 9.3 规则分
         sevs = rule_sevs_by_edge.get(eid, [])
         has_rule = bool(sevs)
         rule_score = _compute_rule_score(sevs)
         if has_rule:
             total_rule_hit_edges += 1
+
+        # 9.4 合并签名稀有度、数值异常与通用语义先验（对无规则良性长尾降权，对非常规语义加权）
+        if sig_rarity_pct is not None and max_num_anomaly is not None:
+            raw_rarity: float | None = round(max(sig_rarity_pct, 0.7 * sig_rarity_pct + 0.3 * max_num_anomaly), 2)
+        elif sig_rarity_pct is not None:
+            raw_rarity = sig_rarity_pct
+        elif max_num_anomaly is not None:
+            raw_rarity = max_num_anomaly
+        else:
+            raw_rarity = None
+
+        sem_boost: float = item["sem_boost"]
+        sem_mult: float = item["sem_mult"]
+        sem_demoted: bool = item["sem_demoted"] and (not has_rule)
+        if raw_rarity is not None:
+            if has_rule or sem_boost > 0.0:
+                eff_rarity: float | None = round(min(100.0, max(0.0, raw_rarity + sem_boost)), 2)
+            elif sem_mult < 1.0:
+                eff_rarity = round(min(100.0, max(0.0, raw_rarity * sem_mult)), 2)
+            else:
+                eff_rarity = raw_rarity
+        else:
+            eff_rarity = None
+
+        # 9.5 注册二阶图异常聚集信号（仅限活跃关系 + 规则命中或非降权极罕见行为/低支持度唯一行为）
+        is_cluster_anom = rel in _CLUSTER_ACTIVE_RELATIONS and (
+            rule_score >= 40.0
+            or (
+                not sem_demoted
+                and eff_rarity is not None
+                and eff_rarity >= 88.0
+                and sig_count <= 3
+            )
+            or (not sem_demoted and low_sup and sig_count <= 2)
+            or (not sem_demoted and sem_boost >= 10.0 and sig_count <= 3)
+        )
+        flow_root: int | None = None
+        if item["flow_id"] is not None or eid in flow_uf_parent:
+            flow_root = _uf_find(eid)
+
+        if is_cluster_anom:
+            proc_ids_to_credit: set[int] = set()
+            if item["actor_proc_id"] is not None:
+                proc_ids_to_credit.add(item["actor_proc_id"])
+            if item["child_proc_id"] is not None:
+                proc_ids_to_credit.add(item["child_proc_id"])
+            # 向上传播 1 跳父进程，串联“同一交互 Shell / 父进程下连发多条极罕见子进程”
+            for pid in list(proc_ids_to_credit):
+                parent_pid = proc_parent_map.get(pid)
+                if parent_pid is not None:
+                    proc_ids_to_credit.add(parent_pid)
+
+            for pid in proc_ids_to_credit:
+                proc_anom_sigs[pid].add(sig)
+                proc_anom_rels[pid].add(rel)
+                if rule_score >= 40.0:
+                    proc_rule_hits[pid] += 1
+                    if rule_score > proc_max_rule[pid]:
+                        proc_max_rule[pid] = rule_score
+
+            sid = item["session_id"]
+            if sid is not None:
+                sess_anom_sigs[sid].add(sig)
+                sess_anom_rels[sid].add(rel)
+                if rule_score >= 40.0:
+                    sess_rule_hits[sid] += 1
+                    if rule_score > sess_max_rule[sid]:
+                        sess_max_rule[sid] = rule_score
+
+            if flow_root is not None:
+                flow_anom_sigs[flow_root].add(sig)
+                flow_anom_rels[flow_root].add(rel)
+                if rule_score >= 40.0:
+                    flow_rule_hits[flow_root] += 1
+                    if rule_score > flow_max_rule[flow_root]:
+                        flow_max_rule[flow_root] = rule_score
+
+            hid = item["host_id"]
+            st_us = item["start_us"]
+            if hid is not None and st_us is not None:
+                wkey = (int(hid), int(st_us) // 300_000_000)
+                host_win_anom_sigs[wkey].add(sig)
+                host_win_anom_rels[wkey].add(rel)
+
+        pass1_records.append(
+            {
+                "item": item,
+                "sig_count": sig_count,
+                "c_n": c_n,
+                "c_v": c_v,
+                "cohort_fallback": cohort_fallback,
+                "low_sup": low_sup,
+                "const_dist": const_dist,
+                "sig_rarity_pct": sig_rarity_pct,
+                "num_anomalies": num_anomalies,
+                "eff_rarity": eff_rarity,
+                "has_rule": has_rule,
+                "rule_score": rule_score,
+                "sem_demoted": sem_demoted,
+                "is_cluster_anom": is_cluster_anom,
+                "flow_root": flow_root,
+            }
+        )
+
+    # 10. 第二遍组装：计算每条边的 cluster_score、最终 context_score 与 rank_score
+    db_rows: list[tuple[str, int, float, float, float, float, str]] = []
+    rel_edge_counts: Counter[str] = Counter()
+    rel_low_support: Counter[str] = Counter()
+    rel_rule_hits: Counter[str] = Counter()
+    rel_rank_sum: dict[str, float] = defaultdict(float)
+    rel_rank_max: dict[str, float] = defaultdict(float)
+    top_candidates_by_rel: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for rec in pass1_records:
+        item = rec["item"]
+        eid = item["edge_id"]
+        rel = item["relation"]
+        h_role = item["host_role"]
+        sig = item["signature"]
+        eff_rarity = rec["eff_rarity"]
+        has_rule = rec["has_rule"]
+        rule_score = rec["rule_score"]
+        low_sup = rec["low_sup"]
+        sig_count = rec["sig_count"]
+        flow_root = rec["flow_root"]
+
+        if low_sup:
+            rel_low_support[rel] += 1
+        if has_rule:
             rel_rule_hits[rel] += 1
 
-        # 9.4 确定性局部组合强度 context_score ∈ [0, 100]
-        # 仅在序列模式命中，或具备规则/高稀有度信号时叠加跨源强关联与多源佐证加成，
-        # 避免数万条常规跨源网络流仅凭 SAME_FLOW 拿到高背景分挤占纯稀有度异常。
-        ctx_score = 0.0
+        # 10.1 计算实体/会话/流/主机时间窗聚集分 cluster_score ∈ [0, 100]
+        # 仅当当前边本身具备异常信号或归属含规则命中的跨层流/进程簇时赋予聚集分，防止孤立良性边搭便车
+        cluster_score = 0.0
+        cluster_key: str | None = None
+        cluster_distinct_sigs = 0
+        cluster_distinct_rels = 0
+        cluster_rule_cnt = 0
+
+        best_c_score = 0.0
+        # (a) 进程/进程树簇
+        if rec["is_cluster_anom"] or has_rule:
+            cand_pids = [p for p in (item["child_proc_id"], item["actor_proc_id"]) if p is not None]
+            for pid in cand_pids:
+                psigs = len(proc_anom_sigs.get(pid, ()))
+                prels = len(proc_anom_rels.get(pid, ()))
+                prules = proc_rule_hits.get(pid, 0)
+                if psigs >= 2 or prels >= 2 or (prules >= 1 and (psigs >= 2 or not has_rule)):
+                    sc = min(
+                        92.0,
+                        max(0, psigs - 1) * 18.0
+                        + max(0, prels - 1) * 16.0
+                        + (22.0 if prules >= 1 else 0.0)
+                        + (10.0 if proc_max_rule.get(pid, 0.0) >= 75.0 else 0.0),
+                    )
+                    if sc > best_c_score:
+                        best_c_score = sc
+                        cluster_key = f"proc:{pid}"
+                        cluster_distinct_sigs = psigs
+                        cluster_distinct_rels = prels
+                        cluster_rule_cnt = prules
+
+        # (b) 会话簇（过滤 >400 条边且无规则命中的系统常驻大环境会话，避免 Session 0 误聚集）
+        sid = item["session_id"]
+        if sid is not None and (rec["is_cluster_anom"] or has_rule):
+            srules = sess_rule_hits.get(sid, 0)
+            is_ambient_sess = session_total_edges.get(sid, 0) > 400 and srules == 0
+            if not is_ambient_sess:
+                ssigs = len(sess_anom_sigs.get(sid, ()))
+                srels = len(sess_anom_rels.get(sid, ()))
+                if ssigs >= 2 or (srules >= 1 and srels >= 2):
+                    sc = min(
+                        86.0,
+                        max(0, ssigs - 1) * 16.0
+                        + max(0, srels - 1) * 14.0
+                        + (20.0 if srules >= 1 else 0.0),
+                    )
+                    if sc > best_c_score:
+                        best_c_score = sc
+                        cluster_key = f"sess:{sid}"
+                        cluster_distinct_sigs = ssigs
+                        cluster_distinct_rels = srels
+                        cluster_rule_cnt = srules
+
+        # (c) 跨层网络流/文件传输簇（使同流的 CONNECT_ATTEMPT 继承 Zeek TLS/CERT 异常信号）
+        if flow_root is not None:
+            frules = flow_rule_hits.get(flow_root, 0)
+            frels = len(flow_anom_rels.get(flow_root, ()))
+            fsigs = len(flow_anom_sigs.get(flow_root, ()))
+            if (frules >= 1 and (frels >= 2 or not has_rule)) or (rec["is_cluster_anom"] and frels >= 2):
+                sc = min(
+                    92.0,
+                    max(0, frels - 1) * 20.0
+                    + (28.0 if frules >= 1 else 0.0)
+                    + (12.0 if flow_max_rule.get(flow_root, 0.0) >= 75.0 else 0.0)
+                    + (8.0 if fsigs >= 2 else 0.0),
+                )
+                if sc > best_c_score:
+                    best_c_score = sc
+                    cluster_key = f"flow:{flow_root}"
+                    cluster_distinct_sigs = fsigs
+                    cluster_distinct_rels = frels
+                    cluster_rule_cnt = frules
+
+        # (d) 主机 5 分钟短窗跨关系小幅爆发加成（仅辅助，不主导）
+        host_burst = 0.0
+        if rec["is_cluster_anom"] and item["host_id"] is not None and item["start_us"] is not None:
+            wkey = (int(item["host_id"]), int(item["start_us"]) // 300_000_000)
+            hrels = len(host_win_anom_rels.get(wkey, ()))
+            hsigs = len(host_win_anom_sigs.get(wkey, ()))
+            if hrels >= 2 and hsigs >= 3:
+                host_burst = min(25.0, (hrels - 1) * 6.0 + (hsigs - 2) * 3.0)
+
+        cluster_score = round(min(100.0, best_c_score + 0.15 * host_burst), 2)
+
+        # 10.2 确定性局部组合强度 + 二阶聚集分融合为 context_score ∈ [0, 100]
+        local_ctx = 0.0
         if eid in pattern_anchor_edges:
-            ctx_score += 75.0
+            local_ctx += 75.0
         elif eid in pattern_support_edges:
-            ctx_score += 55.0
+            local_ctx += 55.0
         s_links = strong_link_count.get(eid, 0)
-        has_anomaly_signal = has_rule or (eff_rarity is not None and eff_rarity >= 88.0)
+        has_anomaly_signal = has_rule or (eff_rarity is not None and eff_rarity >= 88.0 and not rec["sem_demoted"])
         if has_anomaly_signal:
             if s_links > 0:
-                ctx_score += min(25.0, 10.0 + 5.0 * min(s_links, 3))
+                local_ctx += min(25.0, 10.0 + 5.0 * min(s_links, 3))
             if ev_count_by_edge.get(eid, 1) >= 2:
-                ctx_score += 10.0
-        ctx_score = round(min(100.0, ctx_score), 2)
+                local_ctx += 10.0
+        local_ctx = min(100.0, local_ctx)
 
-        # 9.5 综合排序分（缺失项权重归一化并标记覆盖率）
+        if cluster_score > 0.0:
+            scaled_cluster = 0.85 * cluster_score
+            ctx_score = round(
+                min(100.0, max(local_ctx, scaled_cluster) + 0.15 * min(local_ctx, scaled_cluster)),
+                2,
+            )
+        else:
+            ctx_score = round(local_ctx, 2)
+
+        # 10.3 综合排序分（缺失项权重归一化并标记覆盖率）
         rank_score, coverage, avail_comps = _compute_rank_score(
             rule_score=rule_score,
             has_rule_signal=has_rule,
@@ -731,17 +1373,25 @@ def compute_edge_features(
             "signature": sig,
             "host_role": h_role,
             "sig_count": sig_count,
-            "cohort_n": c_n,
-            "cohort_v": c_v,
-            "cohort_fallback": cohort_fallback,
+            "cohort_n": rec["c_n"],
+            "cohort_v": rec["c_v"],
+            "cohort_fallback": rec["cohort_fallback"],
             "low_support": low_sup,
-            "constant_distribution": const_dist,
+            "constant_distribution": rec["const_dist"],
             "background_scope": "scenario_approximate",
-            "sig_rarity_pct": sig_rarity_pct,
-            "numeric_anomalies": num_anomalies,
+            "sig_rarity_pct": rec["sig_rarity_pct"],
+            "semantic_prior_boost": item["sem_boost"],
+            "semantic_prior_mult": item["sem_mult"],
+            "semantic_prior_reasons": item["sem_reasons"],
+            "numeric_anomalies": rec["num_anomalies"],
             "rule_ids": rule_ids_by_edge.get(eid, []),
             "pattern_role": "anchor" if eid in pattern_anchor_edges else ("support" if eid in pattern_support_edges else None),
             "strong_link_count": s_links,
+            "cluster_score": cluster_score,
+            "cluster_key": cluster_key,
+            "cluster_distinct_sigs": cluster_distinct_sigs,
+            "cluster_distinct_rels": cluster_distinct_rels,
+            "cluster_rule_hits": cluster_rule_cnt,
             "group_id": grp_id,
             "group_occurrence_count": grp_occ,
             "group_interarrival_sec": grp_interarrival,
@@ -778,6 +1428,7 @@ def compute_edge_features(
                 "rule_score": rule_score,
                 "rarity_score": eff_rarity,
                 "context_score": ctx_score,
+                "cluster_score": cluster_score,
                 "signature": sig,
                 "subject": item["subject_name"],
                 "object": item["object_name"],
@@ -815,7 +1466,7 @@ def compute_edge_features(
             )
         )
 
-    for rel, bucket in top_candidates_by_rel.items():
+    for _rel, bucket in top_candidates_by_rel.items():
         bucket.sort(key=lambda x: (-x["rank_score"], x["edge_id"]))
 
     report = FeatureRunReport(

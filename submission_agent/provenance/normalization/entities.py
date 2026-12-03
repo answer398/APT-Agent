@@ -1076,12 +1076,22 @@ class EntityRegistry:
             return self.resolve_user(hint, host_id, ts_us)
 
         if etype == "SESSION":
+            sess_user_id: int | None = None
+            if hint.get("username"):
+                u_res = self.resolve_user(
+                    {"type": "USER", "host_key": obs.host_key, "username": hint.get("username")},
+                    host_id,
+                    ts_us,
+                )
+                if u_res.status in {"RESOLVED", "PARTIAL"}:
+                    sess_user_id = u_res.entity_id
             return self.resolve_session(
                 hint,
                 host_id,
                 ts_us,
                 is_login=(obs.relation == "LOGIN" and not is_subject),
                 is_logout=(obs.relation == "LOGOUT" and is_subject),
+                user_id=sess_user_id,
             )
 
         if etype == "FILE":
@@ -1323,6 +1333,18 @@ class EntityRegistry:
                 user_id = subj_res.entity_id
             elif obs.object_hint.get("type") == "USER":
                 user_id = obj_res.entity_id
+            elif obs.subject_hint.get("type") == "SESSION":
+                sess_inst = self.sessions.get(subj_res.entity_id)
+                if sess_inst is not None and sess_inst.user_id is not None:
+                    user_id = sess_inst.user_id
+                elif obs.subject_hint.get("username"):
+                    u_res = self.resolve_user(
+                        {"type": "USER", "host_key": obs.host_key, "username": obs.subject_hint["username"]},
+                        host_id,
+                        ts,
+                    )
+                    if u_res.status in {"RESOLVED", "PARTIAL"}:
+                        user_id = u_res.entity_id
 
             session_id: int | None = None
             if obs.subject_hint.get("type") == "SESSION":

@@ -65,6 +65,6 @@ def test_live_glm53_flash_independent_audit_and_feedback_loop(tmp_path: Path) ->
     assert audit_path.is_file()
     audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
     assert audit_data["model"] == "glm-5.3-flash"
-    assert audit_data["prompt_version"] == "audit-v1"
+    assert audit_data["prompt_version"] == "audit-v3"
     assert audit_data["skipped_model"] is False
     assert set(json.loads(pred_out.read_text(encoding="utf-8")).keys()) == {"ta_physical_ids", "physical_id_set"}

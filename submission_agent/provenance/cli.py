@@ -92,21 +92,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rules = sub.add_parser("detect-rules", help="阶段 2.1：运行通用规则检测并持久化 rule_hits")
     p_rules.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
-    p_rules.add_argument("--rules", type=Path, default=None, help="自定义规则 YAML 路径（默认 rules_v1.yaml）")
-    p_rules.add_argument("--feature-version", type=str, default="v1", help="特征/规则结果版本标识")
+    p_rules.add_argument("--rules", type=Path, default=None, help="自定义规则 YAML 路径（默认 rules_v2.yaml）")
+    p_rules.add_argument("--feature-version", type=str, default="v3", help="特征/规则结果版本标识")
+    p_rules.add_argument("--no-external-kb", action="store_true", help="禁用预编译外部规则与威胁知识库（仅跑核心 YAML 规则）")
     p_rules.add_argument("--no-persist", action="store_true", help="仅评估不写入 rule_hits 表")
     p_rules.add_argument("--output", type=Path, default=None, help="规则检测报告 JSON 输出路径")
 
     p_feat = sub.add_parser("compute-features", help="阶段 2.2：计算行为签名、稀有度分位数、数值异常与 rank_score")
     p_feat.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
-    p_feat.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_feat.add_argument("--feature-version", type=str, default="v3", help="特征版本标识")
     p_feat.add_argument("--top-k", type=int, default=20, help="每种关系导出的 Top-K 供人工核验")
     p_feat.add_argument("--no-persist", action="store_true", help="仅计算不写入 edge_features 表")
     p_feat.add_argument("--output", type=Path, default=None, help="特征报告 JSON 输出路径")
 
     p_rank = sub.add_parser("rank", help="阶段 2.3：多池候选排名、去重合并与覆盖报告（可选重算 2.1/2.2）")
     p_rank.add_argument("--build", type=Path, required=True, help="阶段 1 事实库目录或 provenance.sqlite 路径")
-    p_rank.add_argument("--feature-version", type=str, default="v1", help="特征版本标识")
+    p_rank.add_argument("--feature-version", type=str, default="v3", help="特征版本标识")
     p_rank.add_argument("--recompute", action="store_true", help="排名前自动重跑阶段 2.1 规则与 2.2 特征")
     p_rank.add_argument("--output-jsonl", type=Path, default=None, help="seed_candidates.jsonl 输出路径")
     p_rank.add_argument("--output-report", type=Path, default=None, help="池覆盖报告 JSON 输出路径")
@@ -266,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             db_path,
             rules_path=args.rules,
             feature_version=args.feature_version,
+            enable_external_kb=False if args.no_external_kb else None,
             persist=not args.no_persist,
             output_report_path=args.output,
         )

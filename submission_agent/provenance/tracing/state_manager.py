@@ -117,11 +117,12 @@ class TraceStateManager:
         return self._run_store.recover_interrupted_tasks(self._run_id)
 
     def pop_next_task(self) -> dict[str, Any] | None:
-        """公平轮询弹出下一条待执行任务（受全局 max_tasks 与单图上限约束）。"""
+        """分层公平调度弹出下一条待执行任务（保障 Audit REQUERY 高优通道与核心链深挖配额）。"""
         return self._run_store.pop_next_trace_task(
             self._run_id,
             max_total_tasks=self._config.max_tasks,
             max_tasks_per_graph=self._max_tasks_per_graph,
+            core_graph_depth_quota=self._config.core_graph_depth_quota,
         )
 
     def fail_task(self, task_id: int, *, reason: str = "") -> None:
@@ -140,6 +141,7 @@ class TraceStateManager:
         time_start_us: int | None = None,
         time_end_us: int | None = None,
         cursor: str | None = None,
+        task_source: str = "trace",
     ) -> tuple[int | None, str | None]:
         """校验后幂等入队任务；返回 (task_id 或 None, 拒绝原因或 None)。"""
         if direction not in VALID_DIRECTIONS:
@@ -167,6 +169,7 @@ class TraceStateManager:
             time_start_us=time_start_us,
             time_end_us=time_end_us,
             cursor=cursor,
+            task_source=task_source,
         )
         if tid is None:
             return None, "重复任务（dedup_key 已存在）"
@@ -390,6 +393,49 @@ class TraceStateManager:
                 }
             )
 
+        # C3-0: 若子图初始 SUSPICIOUS 种子仍处于待核验 DEFER，且本轮 Trace 未显式降级该边，
+        # 当且仅当其通过有效 STRONG/MEDIUM 因果链与至少一条已确认 ATTACK 边相连时，自动晋升为已证实 ATTACK。
+        graph_row = self._run_store.get_graph(canon_gid)
+        if graph_row is not None:
+            seed_eid = int(graph_row["seed_edge_id"])
+            seed_verdict = str(graph_row.get("seed_verdict") or "").upper()
+            if not seed_verdict:
+                seed_match = next(
+                    (s for s in self._run_store.list_seeds(self._run_id) if int(s["edge_id"]) == seed_eid),
+                    None,
+                )
+                seed_verdict = str(seed_match["verdict"]).upper() if seed_match else ""
+            existing_members_map = {int(m["edge_id"]): m for m in self._run_store.list_graph_members(canon_gid)}
+            explicit_member_eids = {int(m["edge_id"]) for m in valid_members}
+            seed_member = existing_members_map.get(seed_eid)
+            if (
+                seed_verdict == "SUSPICIOUS"
+                and seed_member is not None
+                and str(seed_member["role"]) == "DEFER"
+                and seed_eid not in explicit_member_eids
+            ):
+                attack_eids_after = {
+                    eid for eid, m in existing_members_map.items() if str(m["role"]) == "ATTACK"
+                } | {int(m["edge_id"]) for m in valid_members if str(m["role"]) == "ATTACK"}
+                all_graph_links = [*self._run_store.list_causal_links(canon_gid), *valid_links]
+                corroborated = any(
+                    str(lk.get("strength", "")).upper() in ("STRONG", "MEDIUM")
+                    and (
+                        (int(lk["from_edge_id"]) == seed_eid and int(lk["to_edge_id"]) in attack_eids_after)
+                        or (int(lk["to_edge_id"]) == seed_eid and int(lk["from_edge_id"]) in attack_eids_after)
+                    )
+                    for lk in all_graph_links
+                )
+                if corroborated:
+                    valid_members.append(
+                        {
+                            "edge_id": seed_eid,
+                            "role": "ATTACK",
+                            "confidence": str(seed_member.get("confidence") or "MEDIUM"),
+                            "reason": "[trace-corroborated] SUSPICIOUS 种子经有效因果链与已确认攻击边关联证实",
+                        }
+                    )
+
         commit_res = self._run_store.commit_trace_step(
             run_id=self._run_id,
             task_id=task_id,
@@ -433,6 +479,7 @@ class TraceStateManager:
         role_counts: dict[str, int] = {}
         attack_eids: list[int] = []
         context_eids: list[int] = []
+        defer_eids: list[int] = []
         for m in members:
             r = str(m["role"])
             role_counts[r] = role_counts.get(r, 0) + 1
@@ -440,9 +487,13 @@ class TraceStateManager:
                 attack_eids.append(int(m["edge_id"]))
             elif r == "CONTEXT":
                 context_eids.append(int(m["edge_id"]))
+            elif r == "DEFER":
+                defer_eids.append(int(m["edge_id"]))
         return {
             "graph_id": canon_gid,
             "seed_edge_id": graph["seed_edge_id"],
+            "seed_verdict": graph.get("seed_verdict") or "",
+            "seed_priority": float(graph.get("seed_priority") or 0.0),
             "status": graph["status"],
             "stop_reason": graph["stop_reason"],
             "tasks_executed": graph["tasks_executed"],
@@ -450,6 +501,7 @@ class TraceStateManager:
             "role_counts": role_counts,
             "attack_edge_ids": attack_eids,
             "context_edge_ids": context_eids,
+            "defer_edge_ids": defer_eids,
             "causal_link_count": len(links),
             "causal_links": links[:30],
             "open_questions": graph["open_questions"],

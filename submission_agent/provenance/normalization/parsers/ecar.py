@@ -245,6 +245,17 @@ def parse_ecar(raw: RawRecord) -> list[ObservationCandidate]:
             object_hint.update({"path": fpath["raw"], "path_key": fpath["compare_key"]})
         if object_uuid:
             object_hint["ecar_object_id"] = object_uuid
+        for src_k, dst_k in (
+            ("signed", "signed"),
+            ("signature", "signature"),
+            ("signature_status", "signature_status"),
+            ("hashes", "hashes"),
+            ("file_hash", "file_hash"),
+            ("sha256", "sha256"),
+        ):
+            val = props.get(src_k)
+            if val is not None and val != "":
+                base_attrs[dst_k] = val
 
     elif key in {("FILE", "CREATE"), ("FILE", "WRITE"), ("FILE", "READ"), ("FILE", "DELETE")}:
         rel_map = {
@@ -294,6 +305,8 @@ def parse_ecar(raw: RawRecord) -> list[ObservationCandidate]:
         }
         if object_uuid:
             object_hint["ecar_object_id"] = object_uuid
+        if reg_val:
+            base_attrs["details"] = reg_val
 
     elif key == ("USER_SESSION", "LOGIN"):
         outcome = normalize_outcome(props.get("outcome"))

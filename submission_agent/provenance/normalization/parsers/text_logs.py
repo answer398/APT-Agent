@@ -37,14 +37,96 @@ _SSHD_ACCEPTED_RE = re.compile(
 _SSHD_FAILED_RE = re.compile(
     r"Failed\s+(\S+)\s+for\s+(?:invalid user\s+)?(\S+)\s+from\s+(\S+)\s+port\s+(\d+)"
 )
-_PAM_OPEN_RE = re.compile(r"pam_unix\(([^:]+):session\):\s+session opened for user\s+([^\s(]+)(?:\([^)]*\))?(?:\s+by\s+([^\s(]+))?")
+_PAM_OPEN_RE = re.compile(
+    r"pam_unix\(([^:]+):session\):\s+session opened for user\s+([^\s(]+)(?:\([^)]*\))?(?:\s+by\s+([^\s(]+))?"
+)
 _PAM_CLOSE_RE = re.compile(r"pam_unix\(([^:]+):session\):\s+session closed for user\s+([^\s(]+)")
+_PAM_AUTH_FAIL_RE = re.compile(r"pam_unix\(([^:]+):auth\):\s+authentication failure;\s*(.*)$")
+_PAM_KV_RE = re.compile(r"\b([a-zA-Z_]+)=([^\s;]*)")
+_LOGIN_SUCCESS_RE = re.compile(
+    r"^(?:(ROOT)\s+)?LOGIN\s+ON\s+(\S+)(?:\s+BY\s+([^\s(,;]+))?(?:\s+FROM\s+([^\s,;]+))?",
+    re.IGNORECASE,
+)
+_LOGIN_FAILED_RE = re.compile(
+    r"^FAILED LOGIN(?:\s*\(\d+\))?\s+ON\s+(\S+)\s+FOR\s+['\"]?([^\s,'\"]+)['\"]?",
+    re.IGNORECASE,
+)
 _SUDO_CMD_RE = re.compile(
     r"^(\S+)\s*:\s*TTY=(\S+)\s*;\s*PWD=([^;]+)\s*;\s*USER=(\S+)\s*;\s*COMMAND=(.+)$"
 )
 _CRON_CMD_RE = re.compile(r"^\(([^)]+)\)\s+CMD\s+\((.+)\)$")
 _LOGIND_NEW_RE = re.compile(r"New session\s+(\S+)\s+of user\s+([^\s.]+)")
 _LOGIND_REM_RE = re.compile(r"Removed session\s+([^\s.]+)")
+
+
+def _apply_pam_template(
+    msg: str,
+    *,
+    host_key: str | None,
+    proc_pid: int | None,
+    attrs: dict[str, Any],
+) -> tuple[str, str, dict[str, Any], dict[str, Any]] | None:
+    """通用 pam_unix(<svc>:session / :auth) 模板：支持 sshd/sudo/login/su 等全部 PAM 会话与认证失败。"""
+    if sm := _PAM_OPEN_RE.search(msg):
+        pam_svc, user, by_user = sm.groups()
+        sess_key = f"pam:{pam_svc}:{proc_pid}:{user}" if proc_pid is not None else None
+        subject_hint = {"type": "USER", "host_key": host_key, "username": user}
+        object_hint: dict[str, Any] = {
+            "type": "SESSION",
+            "host_key": host_key,
+            "pam_service": pam_svc,
+            "username": user,
+        }
+        if sess_key is not None:
+            object_hint["session_id"] = sess_key
+        attrs.update({"pam_service": pam_svc, "username": user, "by_user": by_user})
+        return "LOGIN", "success", subject_hint, object_hint
+
+    if sm := _PAM_CLOSE_RE.search(msg):
+        pam_svc, user = sm.groups()
+        sess_key = f"pam:{pam_svc}:{proc_pid}:{user}" if proc_pid is not None else None
+        subject_hint = {
+            "type": "SESSION",
+            "host_key": host_key,
+            "username": user,
+            "pam_service": pam_svc,
+        }
+        if sess_key is not None:
+            subject_hint["session_id"] = sess_key
+        object_hint = {"type": "EVENT", "event_kind": "SESSION_LOGOUT", "host_key": host_key}
+        attrs.update({"pam_service": pam_svc, "username": user})
+        return "LOGOUT", "success", subject_hint, object_hint
+
+    if sm := _PAM_AUTH_FAIL_RE.search(msg):
+        pam_svc, kv_tail = sm.groups()
+        kv = {k.lower(): v for k, v in _PAM_KV_RE.findall(kv_tail) if v}
+        user = kv.get("user") or kv.get("ruser") or kv.get("logname")
+        rhost_raw = kv.get("rhost")
+        src_ip = normalize_ip(rhost_raw) if rhost_raw else None
+        subject_hint = (
+            {"type": "USER", "host_key": host_key, "username": user}
+            if user
+            else {"type": "HOST", "host_key": host_key}
+        )
+        object_hint = {
+            "type": "AUTH_ATTEMPT",
+            "host_key": host_key,
+            "pam_service": pam_svc,
+        }
+        if src_ip:
+            object_hint["src_ip"] = src_ip
+        attrs.update(
+            {
+                "pam_service": pam_svc,
+                "username": user,
+                "rhost": rhost_raw,
+                "src_ip": src_ip,
+                "tty": kv.get("tty"),
+            }
+        )
+        return "LOGIN_FAILED", "failure", subject_hint, object_hint
+
+    return None
 
 
 def parse_syslog(raw: RawRecord) -> list[ObservationCandidate]:
@@ -126,20 +208,8 @@ def parse_syslog(raw: RawRecord) -> list[ObservationCandidate]:
                 "auth_method": method,
             }
             attrs.update({"auth_method": method, "username": user, "src_ip": normalize_ip(src_ip_raw), "src_port": parse_port(src_port_raw)})
-        elif sm := _PAM_OPEN_RE.search(msg):
-            pam_svc, user, by_user = sm.groups()
-            relation = "LOGIN"
-            outcome = "success"
-            subject_hint = {"type": "USER", "host_key": host_key, "username": user}
-            object_hint = {"type": "SESSION", "host_key": host_key, "pam_service": pam_svc}
-            attrs.update({"pam_service": pam_svc, "username": user, "by_user": by_user})
-        elif sm := _PAM_CLOSE_RE.search(msg):
-            pam_svc, user = sm.groups()
-            relation = "LOGOUT"
-            outcome = "success"
-            subject_hint = {"type": "SESSION", "host_key": host_key, "username": user, "pam_service": pam_svc}
-            object_hint = {"type": "EVENT", "event_kind": "SESSION_LOGOUT", "host_key": host_key}
-            attrs.update({"pam_service": pam_svc, "username": user})
+        elif pam := _apply_pam_template(msg, host_key=host_key, proc_pid=proc_pid, attrs=attrs):
+            relation, outcome, subject_hint, object_hint = pam
 
     elif app_low == "sudo":
         if sm := _SUDO_CMD_RE.match(msg.strip()):
@@ -157,20 +227,37 @@ def parse_syslog(raw: RawRecord) -> list[ObservationCandidate]:
                     "command_line": cmd.strip(),
                 }
             )
-        elif sm := _PAM_OPEN_RE.search(msg):
-            pam_svc, user, by_user = sm.groups()
+        elif pam := _apply_pam_template(msg, host_key=host_key, proc_pid=proc_pid, attrs=attrs):
+            relation, outcome, subject_hint, object_hint = pam
+
+    elif app_low == "login":
+        if pam := _apply_pam_template(msg, host_key=host_key, proc_pid=proc_pid, attrs=attrs):
+            relation, outcome, subject_hint, object_hint = pam
+        elif sm := _LOGIN_SUCCESS_RE.match(msg.strip()):
+            root_kw, tty, by_user, from_host = sm.groups()
+            user = by_user or ("root" if root_kw else None)
+            src_ip = normalize_ip(from_host) if from_host else None
             relation = "LOGIN"
             outcome = "success"
+            subject_hint = (
+                {"type": "USER", "host_key": host_key, "username": user}
+                if user
+                else {"type": "HOST", "host_key": host_key}
+            )
+            sess_key = f"login:{proc_pid}:{tty}" if proc_pid is not None else None
+            object_hint = {"type": "SESSION", "host_key": host_key, "tty": tty, "username": user}
+            if sess_key is not None:
+                object_hint["session_id"] = sess_key
+            if src_ip:
+                object_hint["src_ip"] = src_ip
+            attrs.update({"username": user, "tty": tty, "from_host": from_host, "src_ip": src_ip})
+        elif sm := _LOGIN_FAILED_RE.match(msg.strip()):
+            tty, user = sm.groups()
+            relation = "LOGIN_FAILED"
+            outcome = "failure"
             subject_hint = {"type": "USER", "host_key": host_key, "username": user}
-            object_hint = {"type": "SESSION", "host_key": host_key, "pam_service": pam_svc}
-            attrs.update({"pam_service": pam_svc, "username": user, "by_user": by_user})
-        elif sm := _PAM_CLOSE_RE.search(msg):
-            pam_svc, user = sm.groups()
-            relation = "LOGOUT"
-            outcome = "success"
-            subject_hint = {"type": "SESSION", "host_key": host_key, "username": user, "pam_service": pam_svc}
-            object_hint = {"type": "EVENT", "event_kind": "SESSION_LOGOUT", "host_key": host_key}
-            attrs.update({"pam_service": pam_svc, "username": user})
+            object_hint = {"type": "AUTH_ATTEMPT", "host_key": host_key, "tty": tty}
+            attrs.update({"username": user, "tty": tty})
 
     elif app_low == "cron":
         if sm := _CRON_CMD_RE.match(msg.strip()):
@@ -180,6 +267,8 @@ def parse_syslog(raw: RawRecord) -> list[ObservationCandidate]:
             subject_hint = {"type": "USER", "host_key": host_key, "username": cron_user}
             object_hint = {"type": "COMMAND", "host_key": host_key, "command_line": cmd.strip()}
             attrs.update({"username": cron_user, "command_line": cmd.strip()})
+        elif pam := _apply_pam_template(msg, host_key=host_key, proc_pid=proc_pid, attrs=attrs):
+            relation, outcome, subject_hint, object_hint = pam
 
     elif app_low == "systemd-logind":
         if sm := _LOGIND_NEW_RE.search(msg):
@@ -196,6 +285,13 @@ def parse_syslog(raw: RawRecord) -> list[ObservationCandidate]:
             subject_hint = {"type": "SESSION", "host_key": host_key, "session_id": sess_id}
             object_hint = {"type": "EVENT", "event_kind": "SESSION_LOGOUT", "host_key": host_key}
             attrs.update({"session_id": sess_id})
+        elif pam := _apply_pam_template(msg, host_key=host_key, proc_pid=proc_pid, attrs=attrs):
+            relation, outcome, subject_hint, object_hint = pam
+
+    else:
+        # 兜底匹配任意服务（如 su / crond / systemd / lightdm）发出的通用 pam_unix 会话/认证记录
+        if pam := _apply_pam_template(msg, host_key=host_key, proc_pid=proc_pid, attrs=attrs):
+            relation, outcome, subject_hint, object_hint = pam
 
     return [
         ObservationCandidate(

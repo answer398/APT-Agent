@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import sqlite3
 import time
@@ -16,7 +17,11 @@ from submission_agent.provenance.detection.conditions import (
     evaluate_condition,
     validate_condition_tree,
 )
-from submission_agent.provenance.detection.matchers import get_matcher
+from submission_agent.provenance.detection.external_kb import (
+    ExternalRuleEngine,
+    load_external_rule_engine,
+)
+from submission_agent.provenance.detection.matchers import _classify_anomalous_cert, get_matcher
 from submission_agent.provenance.detection.models import (
     RuleDefinition,
     RuleEvalStats,
@@ -24,9 +29,10 @@ from submission_agent.provenance.detection.models import (
     RuleRunReport,
     RuleSetConfig,
 )
+from submission_agent.provenance.normalization.fields import decode_command_line
 from submission_agent.provenance.storage.db import open_readonly_connection
 
-DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "configs" / "rules_v1.yaml"
+DEFAULT_RULES_PATH = Path(__file__).resolve().parent.parent / "configs" / "rules_v2.yaml"
 
 
 def load_ruleset(path: Path | None = None) -> RuleSetConfig:
@@ -66,13 +72,86 @@ def _basename(path: str | None) -> str:
     return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
 
 
+_RFC5737_TEST_NETS = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+)
+
+
+def _is_private_ip_str(val: Any) -> bool:
+    if not isinstance(val, str) or not val.strip():
+        return False
+    try:
+        addr = ipaddress.ip_address(val.strip())
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address) and any(addr in net for net in _RFC5737_TEST_NETS):
+        return False
+    return bool(addr.is_private or addr.is_loopback or addr.is_link_local)
+
+
 def _build_edge_record(row: sqlite3.Row) -> dict[str, Any]:
-    """将数据库联合查询行组装为规则求值上下文（不修改任何事实）。"""
+    """将数据库联合查询行组装为规则求值上下文（只读派生解码/流/证书字段，不修改任何事实）。"""
     eattrs = _decode_json_dict(row["edge_attrs"])
     sattrs = _decode_json_dict(row["subject_attrs"])
     oattrs = _decode_json_dict(row["object_attrs"])
     s_name = row["subject_name"]
     o_name = row["object_name"]
+    rel = str(row["relation"] or "")
+
+    # 1. 静态只读预解码命令行（规则引擎共享，不修改原始 command_line）
+    cmd = eattrs.get("command_line")
+    if isinstance(cmd, str) and cmd:
+        dec = decode_command_line(cmd)
+        eattrs["has_encoded_command"] = dec.has_encoded
+        eattrs["decoded_is_benign_readonly"] = dec.is_benign_readonly
+        if dec.decoded_text:
+            eattrs["decoded_command_line"] = dec.decoded_text
+            eattrs["effective_command_line"] = f"{cmd}\n{dec.decoded_text}"
+        else:
+            eattrs["effective_command_line"] = cmd
+
+    # 2. 注册表值兼容回填（支持 ECAR 将值存放在 object.attrs.registry_value 的旧库）
+    if rel == "MODIFY_REGISTRY" and not eattrs.get("details") and oattrs.get("registry_value"):
+        eattrs["details"] = oattrs["registry_value"]
+
+    # 3. 网络连接五元组与方向兼容回填（支持 Zeek NETWORK_CONNECT 的 attrs.flow 及端点对象）
+    if rel in ("CONNECT", "CONNECT_ATTEMPT", "NETWORK_CONNECT"):
+        flow_sub = eattrs.get("flow") if isinstance(eattrs.get("flow"), dict) else {}
+        if not eattrs.get("src_ip"):
+            eattrs["src_ip"] = flow_sub.get("src_ip") or sattrs.get("ip") or oattrs.get("src_ip")
+        if eattrs.get("src_port") is None:
+            sp = flow_sub.get("src_port")
+            if sp is None:
+                sp = sattrs.get("port") if sattrs.get("port") is not None else oattrs.get("src_port")
+            if sp is not None:
+                eattrs["src_port"] = sp
+        if not eattrs.get("dst_ip"):
+            eattrs["dst_ip"] = flow_sub.get("dst_ip") or oattrs.get("ip") or oattrs.get("dst_ip")
+        if eattrs.get("dst_port") is None:
+            dp = flow_sub.get("dst_port")
+            if dp is None:
+                dp = oattrs.get("port") if oattrs.get("port") is not None else oattrs.get("dst_port")
+            if dp is not None:
+                eattrs["dst_port"] = dp
+        if not eattrs.get("proto"):
+            eattrs["proto"] = flow_sub.get("proto") or oattrs.get("proto") or sattrs.get("proto")
+        if not eattrs.get("direction"):
+            if eattrs.get("local_orig") is True and eattrs.get("local_resp") is False:
+                eattrs["direction"] = "outbound"
+            elif eattrs.get("local_orig") is False and eattrs.get("local_resp") is True:
+                eattrs["direction"] = "inbound"
+            elif _is_private_ip_str(eattrs.get("src_ip")) and eattrs.get("dst_ip") and not _is_private_ip_str(eattrs.get("dst_ip")):
+                eattrs["direction"] = "outbound"
+
+    # 4. TLS 证书异常只读派生标记
+    if rel == "CERT_OBSERVED":
+        creasons = _classify_anomalous_cert(eattrs)
+        eattrs["cert_has_bare_ip_cn"] = "bare_ip_cn" in creasons
+        eattrs["cert_is_self_signed_leaf"] = "self_signed_leaf" in creasons
+        eattrs["cert_validation_failed"] = "cert_validation_failed" in creasons
+
     return {
         "edge": {
             "edge_id": row["edge_id"],
@@ -175,11 +254,26 @@ def run_rule_detection(
     persist: bool = True,
     output_report_path: Path | None = None,
     busy_timeout_ms: int = 5000,
+    enable_external_kb: bool | None = None,
+    external_rules_path: Path | None = None,
 ) -> tuple[list[RuleHit], RuleRunReport]:
-    """在已发布的事实库上执行通用规则检测，返回命中列表与可解释统计报告。"""
+    """在已发布的事实库上执行通用规则检测（核心规则集 + 可选预编译外部规则与威胁知识库）。"""
     t_total = time.monotonic()
     cfg = ruleset or load_ruleset(rules_path)
     enabled_rules = [r for r in cfg.rules if r.enabled]
+
+    # 默认在未传入自定义 ruleset / 旧版 v1 规则路径时自动启用外部结构化规则包（支持显式开关消融对比）
+    if enable_external_kb is None:
+        use_external = ruleset is None and (
+            rules_path is None or cfg.ruleset_version != "v1"
+        )
+    else:
+        use_external = enable_external_kb
+    ext_engine: ExternalRuleEngine | None = (
+        load_external_rule_engine(str(external_rules_path) if external_rules_path else None)
+        if use_external
+        else None
+    )
 
     conn = open_readonly_connection(db_path, busy_timeout_ms=busy_timeout_ms)
     try:
@@ -187,7 +281,7 @@ def run_rule_detection(
         scenario_id = meta.get("scenario_id", db_path.parent.name)
         build_id = meta.get("build_id", "unknown")
 
-        # 将声明式规则按 relation 分组，每种 relation 只扫描一次索引
+        # 将声明式规则按 relation 分组，每种 relation 只扫描一次索引（同步复用执行外部规则库）
         declarative_by_rel: dict[str, list[RuleDefinition]] = {}
         sequence_rules: list[RuleDefinition] = []
         stats_by_rule: dict[str, RuleEvalStats] = {}
@@ -206,12 +300,17 @@ def run_rule_detection(
                 for rel in rule.relation:
                     declarative_by_rel.setdefault(rel, []).append(rule)
 
+        scan_relations = set(declarative_by_rel)
+        if ext_engine is not None:
+            scan_relations |= ext_engine.supported_relations
+
         hits: list[RuleHit] = []
         seen_pair: set[tuple[int, str]] = set()
+        ext_stats: dict[str, RuleEvalStats] = {}
 
-        # 1. 执行声明式规则（按 relation 走 edge_by_relation 索引，避免全表加载）
-        for rel in sorted(declarative_by_rel):
-            rules_for_rel = declarative_by_rel[rel]
+        # 1. 执行声明式规则 + 外部结构化知识库/Sigma（按 relation 走 edge_by_relation 索引，单遍扫描）
+        for rel in sorted(scan_relations):
+            rules_for_rel = declarative_by_rel.get(rel, [])
             cursor = conn.execute(
                 "SELECT e.edge_id, e.relation, e.subject_id, e.object_id, e.start_us, e.end_us, "
                 "       e.host_id, e.user_id, e.session_id, e.flow_id, e.outcome, "
@@ -261,6 +360,29 @@ def run_rule_detection(
                                 ),
                             )
                         )
+                if ext_engine is not None:
+                    t_ext = time.perf_counter()
+                    ext_hits = ext_engine.evaluate_edge(record, feature_version=feature_version)
+                    ext_ms = (time.perf_counter() - t_ext) * 1000.0
+                    for eh in ext_hits:
+                        key = (eh.anchor_edge_id, eh.rule_id)
+                        if key in seen_pair:
+                            continue
+                        seen_pair.add(key)
+                        hits.append(eh)
+                        est = ext_stats.get(eh.rule_id)
+                        if est is None:
+                            est = RuleEvalStats(
+                                rule_id=eh.rule_id,
+                                rule_version=eh.rule_version,
+                                family=eh.family,
+                                severity=eh.severity,
+                                applicable_relations=[rel],
+                            )
+                            ext_stats[eh.rule_id] = est
+                        est.evaluated_edges += 1
+                        est.hit_count += 1
+                        est.elapsed_ms += ext_ms
 
         # 2. 执行局部序列匹配规则（基于索引查询）
         for rule in sequence_rules:
@@ -323,14 +445,23 @@ def run_rule_detection(
         st = stats_by_rule[r.id]
         st.elapsed_ms = round(st.elapsed_ms, 2)
         rule_stats_list.append(st)
+    for rid in sorted(ext_stats):
+        est = ext_stats[rid]
+        est.elapsed_ms = round(est.elapsed_ms, 2)
+        rule_stats_list.append(est)
 
+    ext_rule_cnt = ext_engine.sigma_rule_count + 8 if ext_engine is not None else 0
     report = RuleRunReport(
         scenario_id=scenario_id,
         build_id=build_id,
-        ruleset_version=cfg.ruleset_version,
+        ruleset_version=(
+            f"{cfg.ruleset_version}+{ext_engine.pack_version}"
+            if ext_engine is not None
+            else cfg.ruleset_version
+        ),
         feature_version=feature_version,
-        total_rules=len(cfg.rules),
-        enabled_rules=len(enabled_rules),
+        total_rules=len(cfg.rules) + ext_rule_cnt,
+        enabled_rules=len(enabled_rules) + ext_rule_cnt,
         total_hits=len(hits),
         distinct_hit_edges=len({h.anchor_edge_id for h in hits}),
         hits_by_family=hits_by_family,

@@ -222,11 +222,22 @@ class StorylineExporter:
         min_ta_conf = _confidence_score(self._cfg.min_ta_step_confidence)
 
         graphs_raw = [g for g in self._store.list_graphs(self._run_id) if g["status"] != "MERGED"]
+        decision_stages = self._store.list_decision_stages(self._run_id)
+        audit_verified_eids: set[int] = set()
+        for iss in self._store.list_audit_issues(self._run_id):
+            if str(iss.get("action") or "").upper() in ("PROMOTE_TO_ATTACK", "ACCEPT") and str(
+                iss.get("status") or ""
+            ).upper() in ("APPLIED", "ACCEPTED"):
+                for eid in iss.get("edge_ids") or []:
+                    audit_verified_eids.add(int(eid))
+
+        seed_edge_ids: set[int] = {int(g["seed_edge_id"]) for g in graphs_raw}
         attack_member_meta: dict[int, dict[str, Any]] = {}
         edge_to_graphs: dict[int, list[int]] = {}
         context_edge_ids: set[int] = set()
         graph_summaries: list[dict[str, Any]] = []
         causal_edge_ids: set[int] = set()
+        verified_non_seed_decision_eids: set[int] = set()
 
         for g in graphs_raw:
             gid = int(g["graph_id"])
@@ -242,6 +253,10 @@ class StorylineExporter:
                 if role == "ATTACK":
                     g_attack.append(eid)
                     edge_to_graphs.setdefault(eid, []).append(gid)
+                    dec_id = m.get("decision_id")
+                    dec_stage = decision_stages.get(int(dec_id), "") if dec_id is not None else ""
+                    if dec_stage in ("trace", "audit_agent"):
+                        verified_non_seed_decision_eids.add(eid)
                     prev = attack_member_meta.get(eid)
                     conf = str(m.get("confidence") or "MEDIUM").upper()
                     if prev is None or _confidence_score(conf) > _confidence_score(prev["confidence"]):
@@ -288,7 +303,16 @@ class StorylineExporter:
                 }
             )
 
-        confirmed_attack_eids = set(attack_member_meta.keys())
+        # C3-0 兜底防线：孤立零因果且未经 Trace 证实或独立 Audit 显式核验（PROMOTE_TO_ATTACK / ACCEPT）的 Seed 默认不进入导出集合
+        unverified_isolated_seed_eids: set[int] = {
+            eid
+            for eid in attack_member_meta
+            if eid in seed_edge_ids
+            and eid not in causal_edge_ids
+            and eid not in verified_non_seed_decision_eids
+            and eid not in audit_verified_eids
+        }
+        confirmed_attack_eids = set(attack_member_meta.keys()) - unverified_isolated_seed_eids
         blocked_eids = {int(e) for e in det_report.blocked_edge_ids}
 
         # 建立 edge_id -> 可导出 EvidenceDecision 列表（全部经过 4.1 原文/索引/边映射硬校验）
@@ -396,6 +420,8 @@ class StorylineExporter:
                 reasons.extend(ta_reasons[pid])
             if not any(d.exportable for d in decs):
                 reasons.append("未通过确定性硬校验，禁止导出")
+            elif eids and all(e in unverified_isolated_seed_eids for e in eids):
+                reasons.append("孤立零因果且未通过 Trace 证实或独立 Audit 复核的初始 Seed，默认不导出")
             elif not reasons:
                 reasons.append("未满足本轮独立选择条件（避免冗余或低置信度证据拉低精确率）")
 
@@ -460,6 +486,7 @@ class StorylineExporter:
                 "ta_evidence_total": sum(len(v) for v in prediction.ta_physical_ids.values()),
                 "physical_id_count": len(prediction.physical_id_set),
                 "confirmed_attack_edges": len(confirmed_attack_eids),
+                "unverified_isolated_seeds_excluded": len(unverified_isolated_seed_eids),
                 "context_edges_excluded": len(context_edge_ids),
                 "blocked_physical_ids": len(det_report.blocked_physical_ids),
                 "ta_physical_ids": prediction.ta_physical_ids,

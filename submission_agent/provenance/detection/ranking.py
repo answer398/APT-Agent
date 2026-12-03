@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from submission_agent.provenance.config import DetectionConfig
+from submission_agent.provenance.normalization.fields import enrich_compact_command_attrs
 from submission_agent.provenance.storage.db import open_readonly_connection
 
 POOL_ORDER: tuple[str, ...] = (
@@ -94,6 +95,12 @@ class _EdgeRow:
     context_score: float
     rank_score: float
     rule_hits: list[dict[str, Any]]
+    session_id: int | None = None
+    flow_id: int | None = None
+    cluster_score: float = 0.0
+    cluster_key: str | None = None
+    cluster_distinct_sigs: int = 0
+    cluster_distinct_rels: int = 0
     group_id: int | None = None
     group_occurrence_count: int = 1
     low_support: bool = False
@@ -111,7 +118,7 @@ class _EdgeRow:
 
 @dataclass
 class SeedCandidate:
-    """可供 Seed Agent 消费的紧凑候选对象（附完整入池依据与组信息）。"""
+    """可供 Seed Agent 消费的紧凑候选对象（附完整入池依据、簇折叠摘要与组信息）。"""
 
     edge_id: int
     relation: str
@@ -139,6 +146,11 @@ class SeedCandidate:
     key_attrs: dict[str, Any]
     low_support: bool = False
     feature_coverage: float = 1.0
+    cluster_score: float = 0.0
+    cluster_key: str | None = None
+    cluster_distinct_sigs: int = 0
+    cluster_distinct_rels: int = 0
+    cluster_members: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -203,6 +215,12 @@ def _extract_compact_attrs(relation: str, attrs: dict[str, Any]) -> dict[str, An
         "user_agent",
         "server_name",
         "version",
+        "subject",
+        "issuer",
+        "ja3",
+        "ja3s",
+        "validation_status",
+        "san_dns",
         "query",
         "qtype_name",
         "rcode_name",
@@ -228,6 +246,7 @@ def _extract_compact_attrs(relation: str, attrs: dict[str, Any]) -> dict[str, An
             if isinstance(val, str) and len(val) > 240:
                 val = val[:240] + "...[truncated]"
             out[k] = val
+    enrich_compact_command_attrs(attrs, out, max_len=240)
     _ = relation
     return out
 
@@ -477,13 +496,18 @@ def _load_fact_rows_for_ranking(
     exclude_ids = {int(x) for x in (flt.get("exclude_edge_ids") or ())}
     exclude_hosts = {int(x) for x in (flt.get("exclude_host_ids") or ())}
 
-    # 轻量级查询：使用 SQLite C 级 json_extract 直接提取 signature 与 sig_count，不 JOIN entities、不反序列化整块 JSON
+    # 轻量级查询：使用 SQLite C 级 json_extract 直接提取 signature/sig_count/cluster 字段，不 JOIN entities、不反序列化整块 JSON
     sql = (
         "SELECT f.edge_id, f.rule_score, f.rarity_score, f.context_score, f.rank_score, "
         "       json_extract(f.feature_json, '$.signature') AS sig, "
         "       json_extract(f.feature_json, '$.sig_count') AS sig_cnt, "
         "       json_extract(f.feature_json, '$.low_support') AS low_sup, "
-        "       e.relation, e.subject_id, e.object_id, e.host_id, e.user_id, e.start_us, e.outcome "
+        "       json_extract(f.feature_json, '$.cluster_score') AS clus_score, "
+        "       json_extract(f.feature_json, '$.cluster_key') AS clus_key, "
+        "       json_extract(f.feature_json, '$.cluster_distinct_sigs') AS clus_sigs, "
+        "       json_extract(f.feature_json, '$.cluster_distinct_rels') AS clus_rels, "
+        "       e.relation, e.subject_id, e.object_id, e.host_id, e.user_id, "
+        "       e.session_id, e.flow_id, e.start_us, e.outcome "
         "FROM edge_features f "
         "JOIN edges e ON e.edge_id = f.edge_id "
         f"WHERE {' AND '.join(clauses)} "
@@ -499,6 +523,7 @@ def _load_fact_rows_for_ranking(
         if hid is not None and hid in exclude_hosts:
             continue
         gid_occ = grp_by_edge.get(eid)
+        clus_key_val = r["clus_key"]
         rows.append(
             _EdgeRow(
                 edge_id=eid,
@@ -514,6 +539,12 @@ def _load_fact_rows_for_ranking(
                 context_score=float(r["context_score"]),
                 rank_score=float(r["rank_score"]),
                 rule_hits=hits_by_edge.get(eid, []),
+                session_id=r["session_id"],
+                flow_id=r["flow_id"],
+                cluster_score=float(r["clus_score"] or 0.0),
+                cluster_key=str(clus_key_val) if clus_key_val else None,
+                cluster_distinct_sigs=int(r["clus_sigs"] or 0),
+                cluster_distinct_rels=int(r["clus_rels"] or 0),
                 group_id=gid_occ[0] if gid_occ else None,
                 group_occurrence_count=gid_occ[1] if gid_occ else 1,
                 low_support=bool(r["low_sup"]),
@@ -531,7 +562,7 @@ def _hydrate_selected_rows(
     feature_version: str,
     host_names: dict[int, str],
 ) -> None:
-    """仅对最终入池的少量候选边补全实体名称、紧凑属性、feature_json 细节与证据数量。"""
+    """仅对最终入池的少量候选边及其簇内核心同簇边补全实体名称、紧凑属性、feature_json 细节与证据数量。"""
     if not rows_by_id:
         return
     ids = sorted(rows_by_id)
@@ -557,6 +588,14 @@ def _hydrate_selected_rows(
             row_obj.signature = str(feat.get("signature") or "")
             row_obj.low_support = bool(feat.get("low_support", False))
             row_obj.feature_coverage = float(feat.get("feature_coverage", 1.0))
+            if "cluster_score" in feat and feat["cluster_score"] is not None:
+                row_obj.cluster_score = float(feat["cluster_score"])
+            if feat.get("cluster_key"):
+                row_obj.cluster_key = str(feat["cluster_key"])
+            if "cluster_distinct_sigs" in feat and feat["cluster_distinct_sigs"] is not None:
+                row_obj.cluster_distinct_sigs = int(feat["cluster_distinct_sigs"])
+            if "cluster_distinct_rels" in feat and feat["cluster_distinct_rels"] is not None:
+                row_obj.cluster_distinct_rels = int(feat["cluster_distinct_rels"])
             row_obj.key_attrs = _extract_compact_attrs(row_obj.relation, eattrs)
 
         for r in conn.execute(
@@ -589,8 +628,14 @@ def _build_candidate_pools(
 
         domain_pool = RELATION_TO_POOL.get(r.relation)
         if domain_pool in eligible_by_pool:
-            # 功能池纳入规则命中、高分、高稀有度或低频签名边
-            if r.rule_score > 0 or r.rarity_score >= 70.0 or r.rank_score >= 25.0 or r.sig_count <= 3:
+            # 功能池纳入规则命中、高分、高稀有度、多信号簇聚合或低频签名边
+            if (
+                r.rule_score > 0
+                or r.rarity_score >= 70.0
+                or r.cluster_score >= 35.0
+                or r.rank_score >= 25.0
+                or r.sig_count <= 3
+            ):
                 eligible_by_pool[domain_pool].append(r)
         else:
             # B 榜未知新关系或通用事件自动归入 EXPLORE，保证零漏网
@@ -629,6 +674,7 @@ def _build_candidate_pools(
                     or is_low_sup
                     or is_weak_cov
                     or r.rarity_score >= 95.0
+                    or r.cluster_score >= 45.0
                     or r.sig_count <= 2
                 ):
                     explore_candidates.append(r)
@@ -641,6 +687,7 @@ def _build_candidate_pools(
                 + (15.0 if r.low_support else 0.0)
                 + (15.0 / float(max(1, r.sig_count)))
                 + 0.5 * r.rarity_score
+                + 0.35 * r.cluster_score
                 + 0.5 * r.rank_score
             )
             dedup_grp, compressed = _dedup_group_and_sig(raw_list, score_fn)
@@ -652,8 +699,8 @@ def _build_candidate_pools(
             )
         elif pool_name == "HIGH_RULE":
             raw_list = eligible_by_pool[pool_name]
-            # 优先使用已衰减后的 rule_score + 稀有度，避免高频噪声规则压制低频高危规则
-            score_fn = lambda r: r.rule_score + 0.25 * r.rarity_score + 0.1 * r.rank_score
+            # 优先使用已衰减后的 rule_score + 稀有度 + 簇聚合信号，避免高频噪声规则压制低频高危规则
+            score_fn = lambda r: r.rule_score + 0.25 * r.rarity_score + 0.2 * r.cluster_score + 0.1 * r.rank_score
             dedup_grp, compressed = _dedup_group_and_sig(raw_list, score_fn)
             picked = _round_robin_pick(
                 dedup_grp,
@@ -666,7 +713,7 @@ def _build_candidate_pools(
             )
         elif pool_name == "PATTERN":
             raw_list = eligible_by_pool[pool_name]
-            score_fn = lambda r: r.rank_score + 0.2 * r.rarity_score
+            score_fn = lambda r: r.rank_score + 0.2 * r.rarity_score + 0.2 * r.cluster_score
             dedup_grp, compressed = _dedup_group_and_sig(raw_list, score_fn)
             picked = _round_robin_pick(
                 dedup_grp,
@@ -676,7 +723,7 @@ def _build_candidate_pools(
             )
         else:
             # EXECUTION / FILE_CONFIG / NETWORK / AUTH 功能池：
-            # 拆分为 [综合风险子配额] + [纯稀有度/低频签名子配额]，防止 R=0 的未知手法被规则分挤出
+            # 拆分为 [综合风险子配额] + [稀有度与二阶簇聚合子配额]，防止 R=0 的隐蔽多步手法被规则分挤出
             raw_list = eligible_by_pool[pool_name]
             if len(raw_list) < limit:
                 seen_ids = {r.edge_id for r in raw_list}
@@ -685,10 +732,18 @@ def _build_candidate_pools(
                         raw_list.append(r)
                         seen_ids.add(r.edge_id)
 
-            rank_fn = lambda r: r.rank_score
-            rarity_fn = lambda r: r.rarity_score + (20.0 / float(max(1, r.sig_count))) + (8.0 if r.low_support else 0.0)
+            rank_fn = lambda r: r.rank_score + 0.15 * r.cluster_score
+            rarity_fn = lambda r: (
+                max(r.rarity_score, r.cluster_score)
+                + 0.35 * r.cluster_score
+                + (20.0 / float(max(1, r.sig_count)))
+                + (8.0 if r.low_support else 0.0)
+            )
 
-            dedup_grp, compressed = _dedup_group_and_sig(raw_list, lambda r: max(rank_fn(r), rarity_fn(r)))
+            dedup_grp, compressed = _dedup_group_and_sig(
+                raw_list,
+                lambda r, rf=rank_fn, rar=rarity_fn: max(rf(r), rar(r)),
+            )
 
             rarity_quota = int(round(limit * domain_rarity_quota_fraction))
             rank_quota = max(0, limit - rarity_quota)
@@ -738,11 +793,155 @@ def _build_candidate_pools(
     return selected_by_pool, pool_stats
 
 
-def _merge_pools_fairly(
+_DOMAIN_POOLS: tuple[str, ...] = ("EXECUTION", "FILE_CONFIG", "NETWORK", "AUTH")
+_MAX_CLUSTER_MEMBERS = 4
+
+
+def _fold_key_for_row(r: _EdgeRow) -> str | None:
+    """提取适合簇折叠的紧密结构键（同跨层流 / 同高信号进程树 / 同非背景会话）；宽泛主机突增键不折叠。"""
+    if r.cluster_key and r.cluster_key.startswith("flow:"):
+        return r.cluster_key
+    if r.flow_id is not None:
+        return f"flow:{r.flow_id}"
+    if r.cluster_key and r.cluster_key.startswith(("proc:", "sess:")) and r.cluster_score >= 30.0:
+        return r.cluster_key
+    return None
+
+
+def _format_cluster_member(sib: _EdgeRow) -> dict[str, Any]:
+    """将同簇折叠兄弟边压缩为紧凑摘要，供 Seed Agent 一并参考与引用。"""
+    compact_attrs: dict[str, Any] = {}
+    for k in (
+        "command_line",
+        "decoded_command_line",
+        "decoded_is_benign_readonly",
+        "dst_ip",
+        "dst_port",
+        "server_name",
+        "subject",
+        "issuer",
+        "query",
+        "uri",
+        "filename",
+        "signed",
+        "signature_status",
+        "granted_access",
+        "details",
+    ):
+        if k in sib.key_attrs:
+            val = sib.key_attrs[k]
+            if isinstance(val, str) and len(val) > 120:
+                val = val[:120] + "..."
+            compact_attrs[k] = val
+            if len(compact_attrs) >= 4:
+                break
+    return {
+        "edge_id": sib.edge_id,
+        "relation": sib.relation,
+        "subject": sib.subject_name,
+        "object": sib.object_name,
+        "rank_score": sib.rank_score,
+        "rule_ids": [h["rule_id"] for h in sib.rule_hits][:3],
+        "attrs": compact_attrs,
+    }
+
+
+def _collect_cluster_siblings_for_hydration(
+    rows: list[_EdgeRow],
+    selected_map: dict[int, _EdgeRow],
+    *,
+    max_per_key: int = 6,
+) -> dict[str, list[_EdgeRow]]:
+    """为已入池的紧密结构簇从全量边中收集 Top 同簇兄弟边，避免 Seed 额外消耗补查轮次。
+
+    按实际容器归属（flow_id / session_id / proc entity_id / cluster_key）匹配，避免同会话不同进程
+    因各自最优 cluster_key 名称不同而错失跨进程兄弟上下文。
+    """
+    needed_keys: set[str] = set()
+    needed_flow_ids: set[int] = set()
+    needed_sess_ids: set[int] = set()
+    needed_proc_ids: set[int] = set()
+    for r in selected_map.values():
+        fkey = _fold_key_for_row(r)
+        if fkey is None:
+            continue
+        needed_keys.add(fkey)
+        kind, _, raw_id = fkey.partition(":")
+        if raw_id.isdigit():
+            val = int(raw_id)
+            if kind == "flow":
+                needed_flow_ids.add(val)
+            elif kind == "sess":
+                needed_sess_ids.add(val)
+            elif kind == "proc":
+                needed_proc_ids.add(val)
+    if not needed_keys:
+        return {}
+
+    grouped: dict[str, list[_EdgeRow]] = defaultdict(list)
+    for r in rows:
+        matched_keys: set[str] = set()
+        fkey = _fold_key_for_row(r)
+        if fkey in needed_keys:
+            matched_keys.add(fkey)
+        if r.flow_id is not None and r.flow_id in needed_flow_ids:
+            matched_keys.add(f"flow:{r.flow_id}")
+        if r.session_id is not None and r.session_id in needed_sess_ids:
+            matched_keys.add(f"sess:{r.session_id}")
+        if r.subject_id in needed_proc_ids:
+            matched_keys.add(f"proc:{r.subject_id}")
+        if r.object_id in needed_proc_ids:
+            matched_keys.add(f"proc:{r.object_id}")
+        for mk in matched_keys:
+            grouped[mk].append(r)
+
+    siblings_by_key: dict[str, list[_EdgeRow]] = {}
+    for fkey, items in grouped.items():
+        items.sort(key=lambda x: (-x.rank_score, -x.rule_score, -x.cluster_score, x.edge_id))
+        picked: list[_EdgeRow] = []
+        seen_rel_sig: set[tuple[str, str]] = set()
+        # 第一轮优先纳入不同 (relation, signature) 代表，最大化多阶段/跨层信息覆盖
+        for it in items:
+            rs = (it.relation, it.signature)
+            if rs in seen_rel_sig:
+                continue
+            seen_rel_sig.add(rs)
+            picked.append(it)
+            if len(picked) >= max_per_key:
+                break
+        if len(picked) < max_per_key:
+            picked_ids = {p.edge_id for p in picked}
+            for it in items:
+                if it.edge_id not in picked_ids:
+                    picked.append(it)
+                    picked_ids.add(it.edge_id)
+                    if len(picked) >= max_per_key:
+                        break
+        siblings_by_key[fkey] = picked
+    return siblings_by_key
+
+
+def _peek_unseen_head(q: deque[_EdgeRow], seen_eids: set[int]) -> _EdgeRow | None:
+    while q and q[0].edge_id in seen_eids:
+        q.popleft()
+    return q[0] if q else None
+
+
+def _pop_unseen_item(q: deque[_EdgeRow], seen_eids: set[int]) -> _EdgeRow | None:
+    while q:
+        item = q.popleft()
+        if item.edge_id not in seen_eids:
+            seen_eids.add(item.edge_id)
+            return item
+    return None
+
+
+def _merge_and_fold_pools(
     selected_by_pool: dict[str, list[_EdgeRow]],
-) -> list[SeedCandidate]:
-    """按池交替轮询合并去重，保留同一边命中多个池的全部入池原因。"""
-    # 先统计每条边在各池中的排名与入池原因
+    *,
+    cluster_siblings_by_key: dict[str, list[_EdgeRow]] | None = None,
+) -> tuple[list[SeedCandidate], dict[int, SeedCandidate]]:
+    """按信号密度动态轮询合并，并对同流/同进程树/同非背景会话执行簇折叠（保留唯一主机与唯一关系覆盖）。"""
     reasons_by_edge: dict[int, list[dict[str, Any]]] = defaultdict(list)
     pools_by_edge: dict[int, list[str]] = defaultdict(list)
     row_by_edge: dict[int, _EdgeRow] = {}
@@ -760,60 +959,177 @@ def _merge_pools_fairly(
                     "rank_score": r.rank_score,
                     "rarity_score": r.rarity_score,
                     "context_score": r.context_score,
+                    "cluster_score": r.cluster_score,
                 }
             )
 
-    # 按池轮询交替产出全局顺序，保证首轮前 12-72 个候选同时覆盖高危规则、组合模式与各类行为
-    queues = [deque(selected_by_pool.get(p, [])) for p in POOL_ORDER if selected_by_pool.get(p)]
+    # 动态信号密度轮询：高危规则/组合模式头部强信号双倍吞吐，功能池按当轮头部最强信号动态排序，EXPLORE 首轮保底后降频
+    pool_queues: dict[str, deque[_EdgeRow]] = {
+        p: deque(selected_by_pool.get(p, [])) for p in POOL_ORDER if selected_by_pool.get(p)
+    }
     ordered_eids: list[int] = []
     seen_eids: set[int] = set()
+    cycle_idx = 0
 
-    while queues:
-        next_queues: list[deque[_EdgeRow]] = []
-        for q in queues:
-            while q:
-                item = q.popleft()
-                if item.edge_id not in seen_eids:
-                    seen_eids.add(item.edge_id)
-                    ordered_eids.append(item.edge_id)
+    while True:
+        # 清理已消费尽的队列
+        active_pools = [p for p in POOL_ORDER if p in pool_queues and _peek_unseen_head(pool_queues[p], seen_eids) is not None]
+        if not active_pools:
+            break
+
+        # 1. HIGH_RULE：头部强信号本轮取 2 条，否则取 1 条
+        if "HIGH_RULE" in active_pools:
+            hr_q = pool_queues["HIGH_RULE"]
+            hr_head = _peek_unseen_head(hr_q, seen_eids)
+            hr_slots = 2 if (hr_head is not None and (hr_head.rule_score >= 65.0 or hr_head.rank_score >= 55.0)) else 1
+            for _ in range(hr_slots):
+                item = _pop_unseen_item(hr_q, seen_eids)
+                if item is None:
                     break
-            if q:
-                next_queues.append(q)
-        queues = next_queues
+                ordered_eids.append(item.edge_id)
 
-    merged: list[SeedCandidate] = []
+        # 2. PATTERN：头部强组合信号本轮取 2 条，否则取 1 条
+        if "PATTERN" in active_pools:
+            pt_q = pool_queues["PATTERN"]
+            pt_head = _peek_unseen_head(pt_q, seen_eids)
+            pt_slots = 2 if (pt_head is not None and (pt_head.rank_score >= 50.0 or pt_head.cluster_score >= 45.0)) else 1
+            for _ in range(pt_slots):
+                item = _pop_unseen_item(pt_q, seen_eids)
+                if item is None:
+                    break
+                ordered_eids.append(item.edge_id)
+
+        # 3. 4 个功能池按当轮头部最高信号密度排序，每池各取 1 条（保证跨域覆盖同时高信号域优先）
+        domain_heads: list[tuple[float, int, str]] = []
+        for d_idx, dp in enumerate(_DOMAIN_POOLS):
+            if dp not in pool_queues:
+                continue
+            head = _peek_unseen_head(pool_queues[dp], seen_eids)
+            if head is not None:
+                sig_strength = max(head.rank_score, head.cluster_score, head.rule_score)
+                domain_heads.append((sig_strength, d_idx, dp))
+        domain_heads.sort(key=lambda x: (-x[0], x[1]))
+        for _, _, dp in domain_heads:
+            item = _pop_unseen_item(pool_queues[dp], seen_eids)
+            if item is not None:
+                ordered_eids.append(item.edge_id)
+
+        # 4. EXPLORE：首轮必然产出（保障未知主机/未知关系进入首批次），后续每两轮取 1 条；其余池耗尽时全量放出
+        if "EXPLORE" in pool_queues:
+            other_non_empty = any(
+                p != "EXPLORE" and _peek_unseen_head(pool_queues[p], seen_eids) is not None
+                for p in pool_queues
+            )
+            if cycle_idx == 0 or cycle_idx % 2 == 0 or not other_non_empty:
+                item = _pop_unseen_item(pool_queues["EXPLORE"], seen_eids)
+                if item is not None:
+                    ordered_eids.append(item.edge_id)
+
+        cycle_idx += 1
+
+    raw_candidates: list[SeedCandidate] = []
+    all_by_eid: dict[int, SeedCandidate] = {}
     for eid in ordered_eids:
         r = row_by_edge[eid]
-        merged.append(
-            SeedCandidate(
-                edge_id=r.edge_id,
-                relation=r.relation,
-                subject_id=r.subject_id,
-                subject_name=r.subject_name,
-                object_id=r.object_id,
-                object_name=r.object_name,
-                host_id=r.host_id,
-                host_name=r.host_name,
-                user_id=r.user_id,
-                start_us=r.start_us,
-                outcome=r.outcome,
-                rank_score=r.rank_score,
-                rule_score=r.rule_score,
-                rarity_score=r.rarity_score,
-                context_score=r.context_score,
-                pools=pools_by_edge[eid],
-                pool_reasons=reasons_by_edge[eid],
-                rule_ids=[h["rule_id"] for h in r.rule_hits],
-                max_rule_severity=max((h["severity"] for h in r.rule_hits), default=0),
-                signature=r.signature,
-                group_id=r.group_id,
-                group_occurrence_count=r.group_occurrence_count,
-                evidence_count=r.evidence_count,
-                key_attrs=r.key_attrs,
-                low_support=r.low_support,
-                feature_coverage=r.feature_coverage,
-            )
+        cand = SeedCandidate(
+            edge_id=r.edge_id,
+            relation=r.relation,
+            subject_id=r.subject_id,
+            subject_name=r.subject_name,
+            object_id=r.object_id,
+            object_name=r.object_name,
+            host_id=r.host_id,
+            host_name=r.host_name,
+            user_id=r.user_id,
+            start_us=r.start_us,
+            outcome=r.outcome,
+            rank_score=r.rank_score,
+            rule_score=r.rule_score,
+            rarity_score=r.rarity_score,
+            context_score=r.context_score,
+            pools=pools_by_edge[eid],
+            pool_reasons=reasons_by_edge[eid],
+            rule_ids=[h["rule_id"] for h in r.rule_hits],
+            max_rule_severity=max((h["severity"] for h in r.rule_hits), default=0),
+            signature=r.signature,
+            group_id=r.group_id,
+            group_occurrence_count=r.group_occurrence_count,
+            evidence_count=r.evidence_count,
+            key_attrs=r.key_attrs,
+            low_support=r.low_support,
+            feature_coverage=r.feature_coverage,
+            cluster_score=r.cluster_score,
+            cluster_key=r.cluster_key,
+            cluster_distinct_sigs=r.cluster_distinct_sigs,
+            cluster_distinct_rels=r.cluster_distinct_rels,
         )
+        raw_candidates.append(cand)
+        all_by_eid[eid] = cand
+
+    # 簇折叠：同流/同进程树/同非背景会话合并至最高优先锚点，释放 Top-K 槽位并把兄弟摘要带给 Seed
+    host_counts: dict[int, int] = defaultdict(int)
+    rel_counts: dict[str, int] = defaultdict(int)
+    for c in raw_candidates:
+        if c.host_id is not None:
+            host_counts[c.host_id] += 1
+        rel_counts[c.relation] += 1
+
+    anchor_by_fkey: dict[str, SeedCandidate] = {}
+    anchor_member_ids: dict[int, set[int]] = defaultdict(set)
+    folded_merged: list[SeedCandidate] = []
+
+    for c in raw_candidates:
+        r = row_by_edge[c.edge_id]
+        fkey = _fold_key_for_row(r)
+        if fkey is not None and fkey in anchor_by_fkey:
+            anchor = anchor_by_fkey[fkey]
+            is_sole_host = c.host_id is not None and host_counts[c.host_id] <= 1
+            is_sole_rel = rel_counts[c.relation] <= 1
+            is_distinct_high_rule = (
+                (not fkey.startswith("flow:"))
+                and c.max_rule_severity >= HIGH_RULE_MIN_SEVERITY
+                and bool(set(c.rule_ids) - set(anchor.rule_ids))
+                and c.relation != anchor.relation
+            )
+            is_much_stronger_rule = c.rule_score > anchor.rule_score + 10.0
+
+            if not (is_sole_host or is_sole_rel or is_distinct_high_rule or is_much_stronger_rule):
+                if c.edge_id not in anchor_member_ids[anchor.edge_id] and len(anchor.cluster_members) < _MAX_CLUSTER_MEMBERS:
+                    anchor.cluster_members.append(_format_cluster_member(r))
+                    anchor_member_ids[anchor.edge_id].add(c.edge_id)
+                if c.host_id is not None:
+                    host_counts[c.host_id] -= 1
+                rel_counts[c.relation] -= 1
+                continue
+
+        folded_merged.append(c)
+        if fkey is not None and fkey not in anchor_by_fkey:
+            anchor_by_fkey[fkey] = c
+
+    # 对每个锚点补齐来自全量事实表的同簇核心兄弟摘要（最多 4 条），使隐蔽零规则簇/跨层流一次呈现给 Seed
+    if cluster_siblings_by_key:
+        for c in folded_merged:
+            r = row_by_edge[c.edge_id]
+            fkey = _fold_key_for_row(r)
+            if fkey is None or len(c.cluster_members) >= _MAX_CLUSTER_MEMBERS:
+                continue
+            existing_ids = anchor_member_ids[c.edge_id]
+            for sib in cluster_siblings_by_key.get(fkey, ()):
+                if sib.edge_id == c.edge_id or sib.edge_id in existing_ids:
+                    continue
+                c.cluster_members.append(_format_cluster_member(sib))
+                existing_ids.add(sib.edge_id)
+                if len(c.cluster_members) >= _MAX_CLUSTER_MEMBERS:
+                    break
+
+    return folded_merged, all_by_eid
+
+
+def _merge_pools_fairly(
+    selected_by_pool: dict[str, list[_EdgeRow]],
+) -> list[SeedCandidate]:
+    """兼容旧接口的合并入口。"""
+    merged, _ = _merge_and_fold_pools(selected_by_pool)
     return merged
 
 
@@ -827,7 +1143,7 @@ def rank_seed_candidates(
     output_report_path: Path | None = None,
     busy_timeout_ms: int = 5000,
 ) -> tuple[list[SeedCandidate], dict[str, list[SeedCandidate]], RankingReport]:
-    """执行完整多池候选排名，返回 (合并去重候选列表, 各池明细, 覆盖报告)。"""
+    """执行完整多池候选排名，返回 (合并去重并簇折叠后的候选列表, 各池明细, 覆盖报告)。"""
     t0 = time.monotonic()
     cfg = detection_config or DetectionConfig(feature_version=feature_version)
 
@@ -851,15 +1167,23 @@ def rank_seed_candidates(
         for rlist in selected_by_pool.values():
             for r in rlist:
                 selected_map[r.edge_id] = r
-        _hydrate_selected_rows(conn, selected_map, feature_version, host_names)
+
+        cluster_siblings_by_key = _collect_cluster_siblings_for_hydration(rows, selected_map)
+        hydrate_map: dict[int, _EdgeRow] = dict(selected_map)
+        for sib_list in cluster_siblings_by_key.values():
+            for sib in sib_list:
+                hydrate_map.setdefault(sib.edge_id, sib)
+        _hydrate_selected_rows(conn, hydrate_map, feature_version, host_names)
     finally:
         conn.close()
 
-    merged = _merge_pools_fairly(selected_by_pool)
+    merged, all_by_eid = _merge_and_fold_pools(
+        selected_by_pool,
+        cluster_siblings_by_key=cluster_siblings_by_key,
+    )
 
-    by_eid = {c.edge_id: c for c in merged}
     candidates_by_pool: dict[str, list[SeedCandidate]] = {
-        p: [by_eid[r.edge_id] for r in rlist if r.edge_id in by_eid]
+        p: [all_by_eid[r.edge_id] for r in rlist if r.edge_id in all_by_eid]
         for p, rlist in selected_by_pool.items()
     }
 

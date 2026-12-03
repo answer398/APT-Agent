@@ -350,6 +350,9 @@ def parse_zeek(raw: RawRecord) -> list[ObservationCandidate]:
             "ssl_history": clean_str(obj.get("ssl_history")),
             "cert_chain_fuids": obj.get("cert_chain_fuids"),
             "client_cert_chain_fuids": obj.get("client_cert_chain_fuids"),
+            "ja3": clean_str(obj.get("ja3")),
+            "ja3s": clean_str(obj.get("ja3s")),
+            "validation_status": clean_str(obj.get("validation_status")),
         }
         return [
             ObservationCandidate(
@@ -451,6 +454,8 @@ def parse_zeek(raw: RawRecord) -> list[ObservationCandidate]:
             "not_valid_before": obj.get("certificate.not_valid_before"),
             "not_valid_after": obj.get("certificate.not_valid_after"),
             "san_dns": obj.get("san.dns"),
+            "san_ip": obj.get("san.ip"),
+            "basic_constraints_ca": obj.get("basic_constraints.ca"),
         }
         return [
             ObservationCandidate(

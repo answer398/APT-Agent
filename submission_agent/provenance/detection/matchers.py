@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from submission_agent.provenance.detection.models import RuleDefinition
+from submission_agent.provenance.normalization.fields import (
+    decode_command_line,
+    is_benign_readonly_ps_command,
+)
 
 SHELL_BASENAMES = frozenset(
     {
@@ -314,12 +320,86 @@ def match_auth_fail_then_success(
     return matches
 
 
+_INTERACTIVE_LOGIN_PARENTS = frozenset({"sshd", "sshd-session", "login", "systemd", "su"})
+_PLAIN_INTERACTIVE_SHELL_CMDS = frozenset(
+    {
+        "-bash",
+        "bash",
+        "/bin/bash",
+        "-sh",
+        "sh",
+        "/bin/sh",
+        "-zsh",
+        "zsh",
+        "/bin/zsh",
+        "-dash",
+        "dash",
+        "/bin/dash",
+    }
+)
+_BARE_CMD_INTERACTIVE_RE = re.compile(
+    r"""^\s*(?:["']?[^"'\s]*cmd(?:\.exe)?["']?)?(?:\s+/[dqk])*\s*$""",
+    re.IGNORECASE,
+)
+_WRITABLE_CHILD_DIR_MARKERS = (
+    "\\downloads\\",
+    "\\desktop\\",
+    "\\users\\public\\",
+    "\\windows\\temp\\",
+    "\\appdata\\local\\temp\\",
+    "\\appdata\\roaming\\",
+    "/tmp/",
+    "/dev/shm/",
+    "/var/tmp/",
+    "/run/shm/",
+)
+_CERT_CN_RE = re.compile(r"(?:^|,)\s*CN=([^,]+)", re.IGNORECASE)
+
+
+def _is_bare_ip(text: str | None) -> bool:
+    if not text:
+        return False
+    try:
+        ipaddress.ip_address(text.strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _is_benign_login_shell_spawn(parent_name: str | None, child_name: str | None, cmd: str | None) -> bool:
+    """过滤交互登录默认拉起的常规无害 Shell（如 sshd -> -bash、explorer -> 空白 cmd / 纯只读查询）。"""
+    p_base = _basename(parent_name)
+    c_base = _basename(child_name)
+    cmd_s = (cmd or "").strip()
+
+    # 1. Linux 常规 SSH / login 登录后拉起的交互登录 Shell（无 -c 或附加参数）
+    if p_base in _INTERACTIVE_LOGIN_PARENTS and c_base in {"bash", "sh", "zsh", "dash"}:
+        if not cmd_s or cmd_s.lower() in _PLAIN_INTERACTIVE_SHELL_CMDS:
+            return True
+
+    # 2. Windows 桌面 explorer.exe 启动无命令参数的交互 cmd 或纯只读运维诊断 PowerShell
+    if p_base == "explorer.exe":
+        if c_base == "cmd.exe" and (not cmd_s or _BARE_CMD_INTERACTIVE_RE.match(cmd_s)):
+            return True
+        if c_base in {"powershell.exe", "pwsh.exe"} and cmd_s:
+            dec = decode_command_line(cmd_s)
+            if dec.has_encoded and dec.is_benign_readonly:
+                return True
+            # 提取 -Command / -c 后面的脚本并做严格只读白名单校验
+            m_cmd = re.search(r"""(?:^|\s)-(?:command|c)\s+(.+)$""", cmd_s, re.IGNORECASE)
+            if m_cmd:
+                inner = m_cmd.group(1).strip().strip("'\"")
+                if is_benign_readonly_ps_command(inner):
+                    return True
+    return False
+
+
 @register_matcher("login_then_suspicious_spawn")
 def match_login_then_suspicious_spawn(
     conn: sqlite3.Connection,
     rule: RuleDefinition,
 ) -> list[SequenceMatch]:
-    """非系统账户成功登录后在 max_seconds 内在同一会话启动交互/脚本解释器进程。"""
+    """非系统账户成功登录后在 max_seconds 内在同一会话启动异常 Shell/脚本或非常规目录程序。"""
     max_seconds = float(rule.parameters.get("max_seconds", 300))
     max_us = int(max_seconds * 1_000_000)
 
@@ -344,33 +424,45 @@ def match_login_then_suspicious_spawn(
         return []
 
     matches: list[SequenceMatch] = []
-    # 利用 edge_by_session 索引查找同会话的 SPAWN
+    # 利用 edge_by_session 索引查找同会话的 SPAWN（过滤默认交互登录 Shell 噪声）
     for sid, (login_eid, login_us, user_name) in login_by_session.items():
         rows = conn.execute(
-            "SELECT e.edge_id, e.start_us, e.attrs_json, o.display_name AS child_name "
+            "SELECT e.edge_id, e.start_us, e.attrs_json, "
+            "       s.display_name AS parent_name, o.display_name AS child_name "
             "FROM edges e "
+            "JOIN entities s ON s.entity_id = e.subject_id "
             "JOIN entities o ON o.entity_id = e.object_id "
             "WHERE e.session_id = ? AND e.relation = 'SPAWN' "
             "  AND e.start_us BETWEEN ? AND ? "
-            "ORDER BY e.start_us, e.edge_id LIMIT 10;",
+            "ORDER BY e.start_us, e.edge_id LIMIT 20;",
             (sid, login_us, login_us + max_us),
         ).fetchall()
         for r in rows:
-            if _basename(r["child_name"]) in SHELL_BASENAMES:
-                eattrs = _load_json(r["attrs_json"])
-                matches.append(
-                    SequenceMatch(
-                        anchor_edge_id=r["edge_id"],
-                        support_edge_ids=[login_eid],
-                        matched_fields={
-                            "user_name": user_name,
-                            "child_process": r["child_name"],
-                            "command_line": eattrs.get("command_line"),
-                        },
-                        time_delta_seconds=round((r["start_us"] - login_us) / 1_000_000.0, 3),
-                    )
+            child_name = r["child_name"] or ""
+            parent_name = r["parent_name"] or ""
+            child_low = child_name.lower()
+            is_shell = _basename(child_name) in SHELL_BASENAMES
+            is_writable_child = any(m in child_low for m in _WRITABLE_CHILD_DIR_MARKERS)
+            if not is_shell and not is_writable_child:
+                continue
+            eattrs = _load_json(r["attrs_json"])
+            cmd = eattrs.get("command_line")
+            if is_shell and not is_writable_child and _is_benign_login_shell_spawn(parent_name, child_name, cmd):
+                continue
+            matches.append(
+                SequenceMatch(
+                    anchor_edge_id=r["edge_id"],
+                    support_edge_ids=[login_eid],
+                    matched_fields={
+                        "user_name": user_name,
+                        "parent_process": parent_name,
+                        "child_process": child_name,
+                        "command_line": cmd,
+                    },
+                    time_delta_seconds=round((r["start_us"] - login_us) / 1_000_000.0, 3),
                 )
-                break
+            )
+            break
     return matches
 
 
@@ -403,13 +495,13 @@ def match_network_to_file_write(
         return []
 
     matches: list[SequenceMatch] = []
-    # 利用 edge_by_subject 索引查该进程在写入前的网络连接
+    # 利用 edge_by_subject 索引查该进程在写入前的网络连接（含 CONNECT / CONNECT_ATTEMPT / NETWORK_CONNECT）
     for proc_id, write_rows in writes_by_proc.items():
         min_t = write_rows[0]["start_us"] - max_us
         max_t = write_rows[-1]["start_us"]
         conns = conn.execute(
             "SELECT edge_id, start_us, attrs_json FROM edges "
-            "WHERE subject_id = ? AND relation IN ('CONNECT','CONNECT_ATTEMPT') "
+            "WHERE subject_id = ? AND relation IN ('CONNECT','CONNECT_ATTEMPT','NETWORK_CONNECT') "
             "  AND start_us BETWEEN ? AND ? "
             "ORDER BY start_us, edge_id LIMIT 50;",
             (proc_id, min_t, max_t),
@@ -440,4 +532,166 @@ def match_network_to_file_write(
                         ),
                     )
                 )
+    return matches
+
+
+def _classify_anomalous_cert(cert_attrs: dict[str, Any]) -> list[str]:
+    """通用判断 TLS 证书是否具备自签名叶证书、裸 IP CN 或异常验证特征。"""
+    reasons: list[str] = []
+    subj = str(cert_attrs.get("subject") or "").strip()
+    issuer = str(cert_attrs.get("issuer") or "").strip()
+    val_status = str(cert_attrs.get("validation_status") or "").strip().lower()
+    is_ca = cert_attrs.get("basic_constraints_ca") is True
+
+    cn: str | None = None
+    m_cn = _CERT_CN_RE.search(subj)
+    if m_cn:
+        cn = m_cn.group(1).strip()
+
+    if cn and _is_bare_ip(cn):
+        reasons.append("bare_ip_cn")
+    elif cn and cn.lower() in {"localhost", "example.com", "test", "default", "unnamed"}:
+        reasons.append("suspicious_default_cn")
+
+    # 自签名证书判定（排除明确的根/中间 CA 证书，保留非 CA 自签名叶证书或裸 IP 自签名证书）
+    if subj and issuer and subj.lower() == issuer.lower():
+        looks_like_root_ca = is_ca or bool(re.search(r"\broot\s+ca\b|\bissuing\s+ca\b|\bcertificate\s+authority\b", subj, re.I))
+        if not looks_like_root_ca or "bare_ip_cn" in reasons:
+            reasons.append("self_signed_leaf")
+
+    if val_status and any(k in val_status for k in ("self signed", "unable to get local issuer", "expired", "revoked")):
+        reasons.append("cert_validation_failed")
+
+    return reasons
+
+
+@register_matcher("tls_no_sni_anomalous_cert")
+def match_tls_no_sni_anomalous_cert(
+    conn: sqlite3.Connection,
+    rule: RuleDefinition,
+) -> list[SequenceMatch]:
+    """无 SNI（或裸 IP SNI / 旧版协议）TLS 握手与同流/同证书链异常证书组合匹配（C2 隐蔽通道通用检测）。"""
+    _ = rule
+    # 1. 收集全部候选异常 TLS_HANDSHAKE（缺失 SNI、裸 IP SNI 或淘汰旧版协议）
+    tls_rows = conn.execute(
+        "SELECT edge_id, flow_id, start_us, attrs_json FROM edges "
+        "WHERE relation = 'TLS_HANDSHAKE' ORDER BY start_us, edge_id;"
+    ).fetchall()
+    if not tls_rows:
+        return []
+
+    cand_tls: dict[int, tuple[sqlite3.Row, dict[str, Any], list[str]]] = {}
+    fuid_to_tls: dict[str, list[int]] = {}
+    flow_to_tls: dict[int, list[int]] = {}
+
+    for r in tls_rows:
+        attrs = _load_json(r["attrs_json"])
+        sni = str(attrs.get("server_name") or "").strip()
+        ver = str(attrs.get("version") or "").strip().lower()
+        tls_reasons: list[str] = []
+        if not sni:
+            tls_reasons.append("missing_sni")
+        elif _is_bare_ip(sni):
+            tls_reasons.append("bare_ip_sni")
+        if ver in {"sslv2", "sslv3", "tlsv10", "tlsv11"}:
+            tls_reasons.append(f"legacy_tls:{ver}")
+        if not tls_reasons:
+            continue
+        eid = int(r["edge_id"])
+        cand_tls[eid] = (r, attrs, tls_reasons)
+        fuids = attrs.get("cert_chain_fuids")
+        if isinstance(fuids, list):
+            for fuid in fuids:
+                fs = str(fuid).strip()
+                if fs:
+                    fuid_to_tls.setdefault(fs, []).append(eid)
+        if r["flow_id"] is not None:
+            flow_to_tls.setdefault(int(r["flow_id"]), []).append(eid)
+
+    if not cand_tls:
+        return []
+
+    # 2. 加载 CERT_OBSERVED 并筛选异常证书（裸 IP CN / 自签名叶证书 / 验证失败）
+    cert_by_eid: dict[int, tuple[sqlite3.Row, dict[str, Any], list[str]]] = {}
+    cert_by_fuid: dict[str, list[int]] = {}
+    cert_by_flow: dict[int, list[int]] = {}
+    for r in conn.execute(
+        "SELECT edge_id, flow_id, start_us, attrs_json FROM edges "
+        "WHERE relation = 'CERT_OBSERVED' ORDER BY start_us, edge_id;"
+    ):
+        cattrs = _load_json(r["attrs_json"])
+        creasons = _classify_anomalous_cert(cattrs)
+        if not creasons:
+            continue
+        ceid = int(r["edge_id"])
+        cert_by_eid[ceid] = (r, cattrs, creasons)
+        cid = str(cattrs.get("id") or "").strip()
+        if cid:
+            cert_by_fuid.setdefault(cid, []).append(ceid)
+        if r["flow_id"] is not None:
+            cert_by_flow.setdefault(int(r["flow_id"]), []).append(ceid)
+
+    if not cert_by_eid:
+        return []
+
+    # 3. 通过 cert_chain_fuids、flow_id 以及 edge_links(SAME_FLOW/SAME_FILE_TRANSFER) 关联 TLS 与异常证书
+    tls_to_certs: dict[int, list[int]] = {}
+    for fuid, tls_eids in fuid_to_tls.items():
+        ceids = cert_by_fuid.get(fuid)
+        if ceids:
+            for teid in tls_eids:
+                tls_to_certs.setdefault(teid, []).extend(ceids)
+
+    for fid, tls_eids in flow_to_tls.items():
+        ceids = cert_by_flow.get(fid)
+        if ceids:
+            for teid in tls_eids:
+                tls_to_certs.setdefault(teid, []).extend(ceids)
+
+    # 补充检查 edge_links 显式桥接（SAME_FLOW / SAME_FILE_TRANSFER，支持 TLS -> TRANSFER_FILE -> CERT 或直连）
+    tls_ids_sorted = sorted(cand_tls)
+    chunk_size = 400
+    for i in range(0, len(tls_ids_sorted), chunk_size):
+        chunk = tls_ids_sorted[i : i + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        link_rows = conn.execute(
+            f"SELECT from_edge_id, to_edge_id FROM edge_links "
+            f"WHERE from_edge_id IN ({ph}) AND link_type IN ('SAME_FLOW','SAME_FILE_TRANSFER') "
+            f"UNION ALL "
+            f"SELECT from_edge_id, to_edge_id FROM edge_links "
+            f"WHERE to_edge_id IN ({ph}) AND link_type IN ('SAME_FLOW','SAME_FILE_TRANSFER');",
+            chunk + chunk,
+        ).fetchall()
+        for lr in link_rows:
+            s_id, d_id = int(lr["from_edge_id"]), int(lr["to_edge_id"])
+            if s_id in cand_tls and d_id in cert_by_eid:
+                tls_to_certs.setdefault(s_id, []).append(d_id)
+            elif d_id in cand_tls and s_id in cert_by_eid:
+                tls_to_certs.setdefault(d_id, []).append(s_id)
+
+    matches: list[SequenceMatch] = []
+    for teid in sorted(tls_to_certs):
+        trow, tattrs, treasons = cand_tls[teid]
+        uniq_ceids = sorted(set(tls_to_certs[teid]))
+        best_ceid = uniq_ceids[0]
+        crow, cattrs, creasons = cert_by_eid[best_ceid]
+        delta_sec: float | None = None
+        if trow["start_us"] is not None and crow["start_us"] is not None:
+            delta_sec = round(abs(crow["start_us"] - trow["start_us"]) / 1_000_000.0, 3)
+        matches.append(
+            SequenceMatch(
+                anchor_edge_id=teid,
+                support_edge_ids=uniq_ceids[:4],
+                matched_fields={
+                    "tls_reasons": treasons,
+                    "cert_reasons": creasons,
+                    "tls_version": tattrs.get("version"),
+                    "server_name": tattrs.get("server_name"),
+                    "cert_subject": cattrs.get("subject"),
+                    "cert_issuer": cattrs.get("issuer"),
+                    "cert_fingerprint": cattrs.get("fingerprint"),
+                },
+                time_delta_seconds=delta_sec,
+            )
+        )
     return matches

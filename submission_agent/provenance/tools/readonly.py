@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from submission_agent.provenance.config import TraceConfig
+from submission_agent.provenance.normalization.fields import enrich_compact_command_attrs
 from submission_agent.provenance.storage.repository import ProvenanceRepository
 from submission_agent.provenance.storage.run_store import RunStore
 from submission_agent.provenance.tracing.retrieval import CausalRetriever
@@ -48,6 +49,7 @@ def _compact_edge(edge: dict[str, Any]) -> dict[str, Any]:
             compact_attrs[k] = v[:260] + "...[truncated]"
         else:
             compact_attrs[k] = v
+    enrich_compact_command_attrs(attrs, compact_attrs, max_len=260)
     out = {
         "edge_id": edge["edge_id"],
         "relation": edge["relation"],

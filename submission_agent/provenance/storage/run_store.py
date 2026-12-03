@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS attack_graphs (
     graph_id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL REFERENCES runs(run_id),
     seed_edge_id INTEGER NOT NULL,
+    seed_verdict TEXT NOT NULL DEFAULT '',
+    seed_priority REAL NOT NULL DEFAULT 0.0,
     status TEXT NOT NULL DEFAULT 'ACTIVE',
     canonical_graph_id INTEGER REFERENCES attack_graphs(graph_id),
     stagnation_rounds INTEGER NOT NULL DEFAULT 0,
@@ -94,6 +96,7 @@ CREATE TABLE IF NOT EXISTS trace_tasks (
     depth INTEGER NOT NULL DEFAULT 0,
     cursor TEXT,
     priority REAL NOT NULL DEFAULT 0.0,
+    task_source TEXT NOT NULL DEFAULT 'trace',
     status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','RUNNING','DONE','FAILED')),
     dedup_key TEXT NOT NULL,
     created_at REAL NOT NULL,
@@ -222,6 +225,8 @@ class RunStore:
             for r in self._conn.execute("PRAGMA table_info(attack_graphs);").fetchall()
         }
         additions = [
+            ("seed_verdict", "TEXT NOT NULL DEFAULT ''"),
+            ("seed_priority", "REAL NOT NULL DEFAULT 0.0"),
             ("stagnation_rounds", "INTEGER NOT NULL DEFAULT 0"),
             ("tasks_executed", "INTEGER NOT NULL DEFAULT 0"),
             ("stop_reason", "TEXT"),
@@ -231,6 +236,13 @@ class RunStore:
         for col_name, col_def in additions:
             if col_name not in cols:
                 self._conn.execute(f"ALTER TABLE attack_graphs ADD COLUMN {col_name} {col_def};")
+
+        task_cols = {
+            r["name"]
+            for r in self._conn.execute("PRAGMA table_info(trace_tasks);").fetchall()
+        }
+        if "task_source" not in task_cols:
+            self._conn.execute("ALTER TABLE trace_tasks ADD COLUMN task_source TEXT NOT NULL DEFAULT 'trace';")
 
         audit_cols = {
             r["name"]
@@ -435,9 +447,9 @@ class RunStore:
             if create_trace_tasks:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO attack_graphs "
-                    "(run_id, seed_edge_id, status, open_questions_json, created_at, updated_at) "
-                    "VALUES (?, ?, 'ACTIVE', ?, ?, ?);",
-                    (run_id, int(edge_id), _jdump(questions), now, now),
+                    "(run_id, seed_edge_id, seed_verdict, seed_priority, status, open_questions_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?, ?);",
+                    (run_id, int(edge_id), verdict, float(priority), _jdump(questions), now, now),
                 )
                 row = self._conn.execute(
                     "SELECT graph_id FROM attack_graphs WHERE run_id = ? AND seed_edge_id = ?;",
@@ -446,16 +458,23 @@ class RunStore:
                 graph_id = int(row["graph_id"])
                 self._conn.execute(
                     "UPDATE attack_graphs SET canonical_graph_id = COALESCE(canonical_graph_id, ?), "
-                    "open_questions_json = ?, updated_at = ? WHERE graph_id = ?;",
-                    (graph_id, _jdump(questions), now, graph_id),
+                    "seed_verdict = ?, seed_priority = ?, open_questions_json = ?, updated_at = ? "
+                    "WHERE graph_id = ?;",
+                    (graph_id, verdict, float(priority), _jdump(questions), now, graph_id),
                 )
 
-                role = "ATTACK" if verdict == "SUSPICIOUS" else "DEFER"
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO graph_members (graph_id, edge_id, role, confidence, decision_id, reason) "
-                    "VALUES (?, ?, ?, ?, ?, ?);",
-                    (graph_id, int(edge_id), role, confidence, decision_id, reason),
-                )
+                # C3-0: 未经 Trace 因果证实或独立 Audit 核验的 Seed 一律落盘为待核验 DEFER，
+                # 严禁直接写成已确认 ATTACK；若已存在成员（如重放/合并）则不覆盖其已有状态。
+                existing_member = self._conn.execute(
+                    "SELECT role FROM graph_members WHERE graph_id = ? AND edge_id = ?;",
+                    (graph_id, int(edge_id)),
+                ).fetchone()
+                if existing_member is None:
+                    self._conn.execute(
+                        "INSERT INTO graph_members (graph_id, edge_id, role, confidence, decision_id, reason) "
+                        "VALUES (?, ?, 'DEFER', ?, ?, ?);",
+                        (graph_id, int(edge_id), confidence, decision_id, reason),
+                    )
 
                 for direction in ("backward", "forward"):
                     dedup_key = make_task_dedup_key(
@@ -466,8 +485,8 @@ class RunStore:
                     )
                     cur = self._conn.execute(
                         "INSERT OR IGNORE INTO trace_tasks "
-                        "(run_id, graph_id, anchor_edge_id, direction, template, depth, priority, status, dedup_key, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, 'AUTO', 0, ?, 'PENDING', ?, ?, ?);",
+                        "(run_id, graph_id, anchor_edge_id, direction, template, depth, priority, task_source, status, dedup_key, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, 'AUTO', 0, ?, 'seed', 'PENDING', ?, ?, ?);",
                         (run_id, graph_id, int(edge_id), direction, float(priority), dedup_key, now, now),
                     )
                     if cur.rowcount > 0 and cur.lastrowid:
@@ -627,6 +646,14 @@ class RunStore:
         ).fetchone()
         return int(row["decision_id"]) if row is not None else None
 
+    def list_decision_stages(self, run_id: str) -> dict[int, str]:
+        """返回本次运行所有 decision_id -> stage 的轻量映射（供导出器核验成员来源）。"""
+        rows = self._conn.execute(
+            "SELECT decision_id, stage FROM decisions WHERE run_id = ?;",
+            (run_id,),
+        ).fetchall()
+        return {int(r["decision_id"]): str(r["stage"]) for r in rows}
+
     def replace_audit_findings(
         self,
         *,
@@ -711,8 +738,9 @@ class RunStore:
         new_role: str,
         reason: str,
         decision_id: int | None = None,
+        confidence: str | None = None,
     ) -> dict[str, Any]:
-        """受控审计接口：显式更新图成员角色（支持 ATTACK -> CONTEXT / REJECT），不修改事实库。"""
+        """受控审计接口：显式更新图成员角色（支持降级 ATTACK -> CONTEXT/REJECT 及晋升 CONTEXT/DEFER -> ATTACK），不修改事实库。"""
         if new_role not in ("ATTACK", "CONTEXT", "DEFER", "REJECT"):
             raise ValueError(f"非法图成员角色: {new_role!r}")
         now = time.time()
@@ -734,9 +762,10 @@ class RunStore:
             if prev_role == new_role:
                 return {"changed": False, "previous_role": prev_role, "new_role": new_role}
             self._conn.execute(
-                "UPDATE graph_members SET role = ?, decision_id = COALESCE(?, decision_id), reason = ? "
+                "UPDATE graph_members SET role = ?, confidence = COALESCE(?, confidence), "
+                "decision_id = COALESCE(?, decision_id), reason = ? "
                 "WHERE graph_id = ? AND edge_id = ?;",
-                (new_role, decision_id, reason, canon_gid, int(edge_id)),
+                (new_role, confidence, decision_id, reason, canon_gid, int(edge_id)),
             )
             self._conn.execute(
                 "UPDATE attack_graphs SET updated_at = ? WHERE graph_id = ?;",
@@ -884,6 +913,7 @@ class RunStore:
         time_start_us: int | None = None,
         time_end_us: int | None = None,
         cursor: str | None = None,
+        task_source: str = "trace",
     ) -> int | None:
         """幂等入队一条溯源任务；若 dedup_key 已存在则返回 None。"""
         now = time.time()
@@ -902,8 +932,8 @@ class RunStore:
             cur = self._conn.execute(
                 "INSERT OR IGNORE INTO trace_tasks "
                 "(run_id, graph_id, anchor_edge_id, direction, template, entity_id, "
-                " time_start_us, time_end_us, depth, cursor, priority, status, dedup_key, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
+                " time_start_us, time_end_us, depth, cursor, priority, task_source, status, dedup_key, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
                 (
                     run_id,
                     canon_gid,
@@ -916,6 +946,7 @@ class RunStore:
                     int(depth),
                     cursor,
                     float(priority),
+                    str(task_source or "trace"),
                     dedup_key,
                     now,
                     now,
@@ -938,9 +969,15 @@ class RunStore:
         *,
         max_total_tasks: int | None = None,
         max_tasks_per_graph: int | None = None,
+        core_graph_depth_quota: int = 4,
     ) -> dict[str, Any] | None:
-        """公平轮询弹出下一条 PENDING 任务（优先已执行任务数最少的 ACTIVE 子图，其次按优先级与深度）。"""
+        """分层调度弹出下一条 PENDING 任务：
+        1. Audit 定向 REQUERY 高优通道（task_source='audit_requery'）优先出队，不被 0 步噪声图饿死；
+        2. 已发现有效因果链且未停滞的核心子图优先获得 core_graph_depth_quota 跳深挖配额；
+        3. 其余常规子图按 tasks_executed ASC, priority DESC 公平轮询。
+        """
         now = time.time()
+        quota = max(1, int(core_graph_depth_quota))
         with self._conn:
             if max_total_tasks is not None:
                 done_total = self.count_executed_tasks(run_id)
@@ -953,22 +990,39 @@ class RunStore:
                     )
                     return None
 
-            # 若有单图任务上限，先把超限的 ACTIVE 子图标为 BUDGET_EXHAUSTED
+            # 若有单图任务上限，把超限且无待执行 audit_requery 的 ACTIVE 子图标为 BUDGET_EXHAUSTED
             if max_tasks_per_graph is not None:
                 self._conn.execute(
                     "UPDATE attack_graphs SET status = 'BUDGET_EXHAUSTED', "
                     "stop_reason = COALESCE(stop_reason, 'GRAPH_TASK_LIMIT'), updated_at = ? "
-                    "WHERE run_id = ? AND status = 'ACTIVE' AND tasks_executed >= ?;",
+                    "WHERE run_id = ? AND status = 'ACTIVE' AND tasks_executed >= ? "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM trace_tasks t WHERE t.graph_id = attack_graphs.graph_id "
+                    "  AND t.status = 'PENDING' AND t.task_source = 'audit_requery'"
+                    ");",
                     (now, run_id, int(max_tasks_per_graph)),
                 )
 
             row = self._conn.execute(
                 "SELECT t.* FROM trace_tasks t "
                 "JOIN attack_graphs g ON g.graph_id = t.graph_id "
+                "LEFT JOIN ("
+                "  SELECT graph_id, COUNT(*) AS strong_link_cnt "
+                "  FROM causal_links WHERE UPPER(strength) IN ('STRONG', 'MEDIUM') "
+                "  GROUP BY graph_id"
+                ") cl ON cl.graph_id = g.graph_id "
                 "WHERE t.run_id = ? AND t.status = 'PENDING' AND g.status = 'ACTIVE' "
-                "ORDER BY g.tasks_executed ASC, t.priority DESC, t.depth ASC, t.task_id ASC "
+                "ORDER BY "
+                "  CASE WHEN t.task_source = 'audit_requery' THEN 0 ELSE 1 END ASC, "
+                "  CASE "
+                "    WHEN t.task_source = 'audit_requery' THEN 0 "
+                "    WHEN COALESCE(cl.strong_link_cnt, 0) > 0 AND g.stagnation_rounds = 0 AND g.tasks_executed < ? THEN 0 "
+                "    ELSE 1 "
+                "  END ASC, "
+                "  CASE WHEN t.task_source = 'audit_requery' THEN 0 ELSE g.tasks_executed END ASC, "
+                "  t.priority DESC, t.depth ASC, t.task_id ASC "
                 "LIMIT 1;",
-                (run_id,),
+                (run_id, quota),
             ).fetchone()
             if row is None:
                 # 将没有 PENDING 任务的 ACTIVE 子图标为 QUIESCENT
@@ -1091,8 +1145,11 @@ class RunStore:
                     if new_role in ("ATTACK", "CONTEXT"):
                         added_facts += 1
                 else:
-                    # 仅当新角色优先级高于旧角色时升级（如 DEFER -> ATTACK），避免误降级已确认攻击边
-                    if role_rank.get(new_role, 0) > role_rank.get(str(prev["role"]), 0):
+                    prev_role = str(prev["role"])
+                    # 仅当新角色优先级高于旧角色，或待核验 DEFER 成员得到明确 Trace 定性时更新，避免误降级已确认 ATTACK/CONTEXT
+                    if role_rank.get(new_role, 0) > role_rank.get(prev_role, 0) or (
+                        prev_role == "DEFER" and new_role == "REJECT"
+                    ):
                         self._conn.execute(
                             "UPDATE graph_members SET role = ?, confidence = ?, decision_id = ?, reason = ? "
                             "WHERE graph_id = ? AND edge_id = ?;",
@@ -1135,8 +1192,8 @@ class RunStore:
                 c_t = self._conn.execute(
                     "INSERT OR IGNORE INTO trace_tasks "
                     "(run_id, graph_id, anchor_edge_id, direction, template, entity_id, "
-                    " time_start_us, time_end_us, depth, cursor, priority, status, dedup_key, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
+                    " time_start_us, time_end_us, depth, cursor, priority, task_source, status, dedup_key, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
                     (
                         run_id,
                         canon_gid,
@@ -1149,6 +1206,7 @@ class RunStore:
                         int(nt.get("depth", 1)),
                         nt.get("cursor"),
                         float(nt.get("priority", 50.0)),
+                        str(nt.get("task_source") or "trace"),
                         d_key,
                         now,
                         now,
@@ -1295,8 +1353,8 @@ class RunStore:
                 c_t = self._conn.execute(
                     "INSERT OR IGNORE INTO trace_tasks "
                     "(run_id, graph_id, anchor_edge_id, direction, template, entity_id, "
-                    " time_start_us, time_end_us, depth, cursor, priority, status, dedup_key, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
+                    " time_start_us, time_end_us, depth, cursor, priority, task_source, status, dedup_key, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?);",
                     (
                         run_id,
                         dst,
@@ -1309,6 +1367,7 @@ class RunStore:
                         t["depth"],
                         t["cursor"],
                         t["priority"],
+                        t["task_source"] if "task_source" in t.keys() else "trace",
                         new_dkey,
                         now,
                         now,

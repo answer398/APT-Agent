@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import re
+import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -347,3 +349,213 @@ def infer_host_from_filepath(filepath: str) -> str | None:
     if parts:
         return normalize_host(parts[0])
     return None
+
+
+# ==================== C3-1：确定性静态命令预解码（纯只读、绝不执行） ====================
+
+_MAX_B64_TOKEN_CHARS = 16384
+_MAX_DECODED_OUTPUT_CHARS = 2048
+
+_PS_ENC_FLAG_RE = re.compile(
+    r"""(?:^|\s)-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+['"]?([A-Za-z0-9+/=_-]{12,})['"]?""",
+    re.IGNORECASE,
+)
+_PS_FROM_B64_RE = re.compile(
+    r"""FromBase64String\s*\(\s*['"]([A-Za-z0-9+/=]{12,})['"]\s*\)""",
+    re.IGNORECASE,
+)
+_UNIX_B64_PIPE_RE = re.compile(
+    r"""(?:echo(?:\s+-[en]+)?\s+['"]?([A-Za-z0-9+/=]{12,})['"]?\s*\|\s*base64\s+(?:-d|--decode)|base64\s+(?:-d|--decode)\s*<<<\s*['"]?([A-Za-z0-9+/=]{12,})['"]?)""",
+    re.IGNORECASE,
+)
+_PCT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
+
+# 严格只读 PowerShell 运维诊断白名单（仅限常见只读 Get/Test 查询与纯管道筛选）
+_BENIGN_PS_LEAD_RE = re.compile(
+    r"""^\s*(?:Get-HotFix|Get-Process|Get-Service|Get-EventLog|Get-WinEvent|Get-ScheduledTask|Get-ChildItem|Get-Item|Get-Date|Get-ComputerInfo|Get-Disk|Get-Volume|Get-NetAdapter|Get-NetIPAddress|Test-NetConnection|Get-WmiObject\s+(?:Win32_LogicalDisk|Win32_OperatingSystem|Win32_ComputerSystem|Win32_QuickFixEngineering)|Get-CimInstance\s+(?:Win32_LogicalDisk|Win32_OperatingSystem|Win32_ComputerSystem))\b""",
+    re.IGNORECASE,
+)
+_BENIGN_PS_PIPE_CMDLETS = frozenset(
+    {
+        "where-object",
+        "where",
+        "select-object",
+        "select",
+        "sort-object",
+        "sort",
+        "measure-object",
+        "measure",
+        "format-table",
+        "ft",
+        "format-list",
+        "fl",
+        "group-object",
+        "group",
+        "out-string",
+    }
+)
+_OFFENSIVE_DECODED_TOKENS_RE = re.compile(
+    r"""(?:\biex\b|invoke-expression|invoke-webrequest|\biwr\b|\birm\b|invoke-restmethod|downloadstring|downloadfile|downloaddata|net\.webclient|net\.sockets|tcpclient|start-process|new-object\s+.*(?:webclient|socket|memorystream|gzipstream|scriptblock|comobject)|frombase64string|reflection\.assembly|virtualalloc|amsiutils|amsiinitfailed|set-mppreference|add-mppreference|disable-windowsoptionalfeature|out-file|set-content|add-content|export-csv|compress-archive|copy-item|move-item|remove-item|new-service|set-itemproperty|new-itemproperty|\breg\s+(?:add|save|export|delete)|schtasks|vssadmin|wevtutil|wbadmin|bcdedit|certutil|bitsadmin|mshta|rundll32|regsvr32|mimikatz|sekurlsa|lsass|procdump|comsvcs|ntdsutil|rubeus|sharphound|whoami|nltest|dsquery|adfind|get-ad\w+|net\s+(?:user|group|localgroup|share|view|use)|cmd(?:\.exe)?\s+/c|powershell(?:\.exe)?\s+-(?:e|en|enc|c|w|nop)|https?://|ftp://|/dev/tcp/|bash\s+-i|chmod\s+\+x|curl\s+|wget\s+|nc\s+-|ncat\s+|python3?\s+-c)""",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class CommandDecodeResult:
+    """静态命令解码结果（只读派生，绝不修改原始命令）。"""
+
+    has_encoded: bool
+    decoded_text: str | None
+    encoding_kind: str | None = None
+    is_benign_readonly: bool = False
+
+
+def _printable_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    printable = sum(1 for ch in text if ch in "\t\r\n" or (" " <= ch <= "~") or ("\u4e00" <= ch <= "\u9fff"))
+    return printable / len(text)
+
+
+def _try_decode_base64_payload(token: str, *, prefer_utf16le: bool) -> str | None:
+    cleaned = token.strip().strip("'\"")
+    if not cleaned or len(cleaned) > _MAX_B64_TOKEN_CHARS:
+        return None
+    # 兼容 URL-safe base64 字符
+    b64_norm = cleaned.replace("-", "+").replace("_", "/")
+    pad = "=" * (-len(b64_norm) % 4)
+    try:
+        raw = base64.b64decode(b64_norm + pad, validate=False)
+    except Exception:
+        return None
+    if not raw or len(raw) > _MAX_B64_TOKEN_CHARS:
+        return None
+
+    candidates: list[tuple[float, str]] = []
+    encodings = ("utf-16le", "utf-8") if prefer_utf16le else ("utf-8", "utf-16le")
+    for enc in encodings:
+        if enc == "utf-16le" and len(raw) % 2 != 0:
+            continue
+        try:
+            text = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        text = text.replace("\x00", "").strip()
+        if not text:
+            continue
+        ratio = _printable_ratio(text)
+        if ratio >= 0.80:
+            candidates.append((ratio, text))
+            if enc == encodings[0] and ratio >= 0.90:
+                break
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1][:_MAX_DECODED_OUTPUT_CHARS]
+
+
+def is_benign_readonly_ps_command(decoded: str | None) -> bool:
+    """严格判定解码后的 PowerShell 载荷是否属于纯只读常规运维查询。"""
+    if not decoded:
+        return False
+    text = decoded.strip()
+    if not text or len(text) > 512:
+        return False
+    # 多语句（分号或换行）直接视为非纯只读，防止隐藏第二阶段载荷
+    if ";" in text or "\n" in text or "\r" in text:
+        return False
+    # 存在任意攻击/写入/外联/下载/凭据/AD枚举/二级执行特征则直接返回 False
+    if _OFFENSIVE_DECODED_TOKENS_RE.search(text):
+        return False
+    # 存在重定向写入或子表达式执行 $(...) 时不视为纯只读
+    if ">" in text or "$(" in text or "`" in text:
+        return False
+    if not _BENIGN_PS_LEAD_RE.match(text):
+        return False
+
+    # 校验管道后续每段均仅使用只读筛选/排序/统计 cmdlet
+    segments = [seg.strip() for seg in text.split("|")]
+    for seg in segments[1:]:
+        if not seg:
+            return False
+        first_tok = seg.split(None, 1)[0].strip().lower()
+        if first_tok not in _BENIGN_PS_PIPE_CMDLETS:
+            return False
+    return True
+
+
+def decode_command_line(command_line: str | None) -> CommandDecodeResult:
+    """静态、安全、有界地预解码命令行中的 Base64/URL 编码片段。"""
+    if not command_line or not isinstance(command_line, str):
+        return CommandDecodeResult(has_encoded=False, decoded_text=None)
+
+    # 1. PowerShell -e/-en/-enc/-EncodedCommand（优先 UTF-16LE）
+    m_ps = _PS_ENC_FLAG_RE.search(command_line)
+    if m_ps:
+        dec = _try_decode_base64_payload(m_ps.group(1), prefer_utf16le=True)
+        return CommandDecodeResult(
+            has_encoded=True,
+            decoded_text=dec,
+            encoding_kind="ps_encoded_command",
+            is_benign_readonly=is_benign_readonly_ps_command(dec),
+        )
+
+    # 2. PowerShell [Convert]::FromBase64String(...)
+    m_fb = _PS_FROM_B64_RE.search(command_line)
+    if m_fb:
+        dec = _try_decode_base64_payload(m_fb.group(1), prefer_utf16le=False)
+        return CommandDecodeResult(
+            has_encoded=True,
+            decoded_text=dec,
+            encoding_kind="from_base64_string",
+            is_benign_readonly=False,
+        )
+
+    # 3. Linux echo <b64> | base64 -d / base64 -d <<< <b64>
+    m_ux = _UNIX_B64_PIPE_RE.search(command_line)
+    if m_ux:
+        token = m_ux.group(1) or m_ux.group(2) or ""
+        dec = _try_decode_base64_payload(token, prefer_utf16le=False)
+        return CommandDecodeResult(
+            has_encoded=True,
+            decoded_text=dec,
+            encoding_kind="unix_base64",
+            is_benign_readonly=False,
+        )
+
+    # 4. URL 百分号编码（仅当出现 >=3 个 %XX 且解码结果不同时派生）
+    if len(_PCT_ENCODED_RE.findall(command_line)) >= 3 and len(command_line) <= _MAX_B64_TOKEN_CHARS:
+        unq = urllib.parse.unquote(command_line)
+        if unq != command_line and _printable_ratio(unq) >= 0.80:
+            return CommandDecodeResult(
+                has_encoded=True,
+                decoded_text=unq[:_MAX_DECODED_OUTPUT_CHARS],
+                encoding_kind="url_encoded",
+                is_benign_readonly=False,
+            )
+
+    return CommandDecodeResult(has_encoded=False, decoded_text=None)
+
+
+def enrich_compact_command_attrs(
+    attrs: dict[str, Any] | None,
+    target: dict[str, Any],
+    *,
+    max_len: int = 240,
+) -> None:
+    """在面向 LLM 的紧凑属性视图中派生 decoded_command_line（不改原始属性）。"""
+    if not attrs:
+        return
+    cmd = attrs.get("command_line")
+    if not isinstance(cmd, str) or not cmd:
+        return
+    res = decode_command_line(cmd)
+    if not res.has_encoded or not res.decoded_text:
+        return
+    dec = res.decoded_text
+    if len(dec) > max_len:
+        dec = dec[:max_len] + "...[truncated]"
+    target["decoded_command_line"] = dec
+    if res.is_benign_readonly:
+        target["decoded_is_benign_readonly"] = True

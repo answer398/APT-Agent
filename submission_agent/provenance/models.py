@@ -95,6 +95,7 @@ class ModelUsage(BaseModel):
     usage_complete: bool = True
     cost_cny: float = 0.0
     estimated_cost_cny: float = 0.0
+    api_calls: int = 0
 
 
 class ModelResponse(BaseModel):

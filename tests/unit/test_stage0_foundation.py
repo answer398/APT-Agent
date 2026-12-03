@@ -185,7 +185,70 @@ def test_model_client_handles_invalid_json_and_429() -> None:
     )
     assert resp.ok is True
     assert resp.parsed == {"verdict": "BENIGN", "score": 5}
+    assert resp.usage.api_calls == 2
     assert bm.get_scenario_ledger("A1").model_calls == 2
+
+
+def test_model_client_wire_model_allowlist() -> None:
+    clock = FakeClock()
+    cfg = AppConfig()
+    bm = BudgetManager(cfg.budget, cfg.model, clock=clock)
+    base_env = {
+        "OPENAI_BASE_URL": "http://localhost:8000/v1",
+        "OPENAI_API_KEY": "sk-test-key",
+        "OPENAI_MODEL": '["glm-5.3-flash"]',
+    }
+
+    # 默认未配置 PROVENANCE_WIRE_MODEL 时严格使用精确模型名 glm-5.3-flash
+    default_client = ModelClient.from_env(cfg.model, bm, env=base_env)
+    assert default_client.is_available is True
+    assert default_client.wire_model == FIXED_MODEL_NAME
+
+    # 显式允许厂商前缀 z-ai/glm-5.3-flash（通过 PROVENANCE_WIRE_MODEL 或 OPENAI_MODEL 中的同模型前缀）
+    prefixed_client = ModelClient.from_env(
+        cfg.model,
+        bm,
+        env={**base_env, "PROVENANCE_WIRE_MODEL": "z-ai/glm-5.3-flash"},
+    )
+    assert prefixed_client.is_available is True
+    assert prefixed_client.wire_model == "z-ai/glm-5.3-flash"
+
+    env_vendor_only = ModelClient.from_env(
+        cfg.model,
+        bm,
+        env={**base_env, "OPENAI_MODEL": "z-ai/glm-5.3-flash"},
+    )
+    assert env_vendor_only.is_available is True
+    assert env_vendor_only.wire_model == "z-ai/glm-5.3-flash"
+
+    # 若 OPENAI_MODEL 同时包含精确名与前缀名，默认优先精确名 glm-5.3-flash
+    both_models = ModelClient.from_env(
+        cfg.model,
+        bm,
+        env={**base_env, "OPENAI_MODEL": '["z-ai/glm-5.3-flash", "glm-5.3-flash"]'},
+    )
+    assert both_models.is_available is True
+    assert both_models.wire_model == FIXED_MODEL_NAME
+
+    # 线协议使用 z-ai/glm-5.3-flash，但响应逻辑模型名仍固定上报 glm-5.3-flash
+    mock_backend = MockModelBackend(lambda msgs, mt, eff: {"verdict": "BENIGN", "score": 1})
+    wired_mock = ModelClient(cfg.model, bm, backend=mock_backend, wire_model="z-ai/glm-5.3-flash")
+    resp = wired_mock.complete_json(scenario="S1", messages=[{"role": "user", "content": "ping"}])
+    assert resp.ok is True
+    assert resp.model == FIXED_MODEL_NAME
+    assert mock_backend.calls[0]["model"] == "z-ai/glm-5.3-flash"
+
+    # 严格拒绝切换为任何其他模型
+    rejected_client = ModelClient.from_env(
+        cfg.model,
+        bm,
+        env={**base_env, "PROVENANCE_WIRE_MODEL": "gpt-4o"},
+    )
+    assert rejected_client.is_available is False
+    assert "PROVENANCE_WIRE_MODEL" in (rejected_client.unavailable_reason or "")
+
+    with pytest.raises(ValueError):
+        ModelClient(cfg.model, bm, backend=mock_backend, wire_model="deepseek-v4.1-flash")
 
 
 def test_prediction_strict_contract() -> None:

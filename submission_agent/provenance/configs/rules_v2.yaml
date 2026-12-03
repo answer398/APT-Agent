@@ -1,0 +1,871 @@
+ruleset_version: v2
+rules:
+  # ==================== 1. 执行异常 (EXECUTION) ====================
+  - id: exec_encoded_or_obfuscated_command
+    version: 2
+    family: EXECUTION
+    relation: [SPAWN, EXEC_COMMAND_OBSERVED]
+    required_fields: [attrs.command_line]
+    context_fields: [subject.display_name, edge.user_id, attrs.decoded_command_line]
+    severity: 85
+    rationale: 命令行包含非运维只读的编码载荷、内存加载、下载执行、隐蔽绕过或反向 Shell 特征
+    condition:
+      all:
+        - field: attrs.command_line
+          op: exists
+        - any:
+            - all:
+                - field: attrs.has_encoded_command
+                  op: eq
+                  value: true
+                - not:
+                    field: attrs.decoded_is_benign_readonly
+                    op: eq
+                    value: true
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:frombase64string|invoke-expression|\biex\b|downloadstring|downloadfile|downloaddata|net\.webclient|invoke-webrequest|\biwr\b.*(?:\||-outfile|-o\s)|reflection\.assembly|amsiutils|amsiinitfailed)'
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:base64\s+(?:-d|--decode)|curl\s+[^|]+\|\s*(?:ba|da|z)?sh|wget\s+[^|]+\|\s*(?:ba|da|z)?sh|/dev/tcp/|python3?\s+-c\s+.*(?:socket|pty|subprocess|urllib|exec\()|perl\s+-e\s+.*socket|ruby\s+-rsocket|php\s+-r\s+.*fsockopen|socat\s+.*exec:)'
+            - all:
+                - field: attrs.effective_command_line
+                  op: iregex
+                  value: '(?:bypass\s+.*-w(?:indowstyle)?\s+hidden|-w(?:indowstyle)?\s+hidden\s+.*bypass)'
+                - not:
+                    field: attrs.decoded_is_benign_readonly
+                    op: eq
+                    value: true
+
+  - id: exec_abnormal_parent_shell
+    version: 2
+    family: EXECUTION
+    relation: [SPAWN]
+    required_fields: [subject.basename, object.basename]
+    context_fields: [attrs.command_line, edge.user_id]
+    severity: 78
+    rationale: 办公软件、Web/数据库服务或异常系统宿主进程拉起命令或脚本解释器，疑似初始利用或横向执行
+    condition:
+      all:
+        - field: subject.basename
+          op: iin
+          value:
+            - w3wp.exe
+            - httpd
+            - httpd.exe
+            - nginx
+            - apache2
+            - tomcat
+            - java
+            - java.exe
+            - php
+            - php-fpm
+            - php.exe
+            - node
+            - node.exe
+            - mysqld
+            - postgres
+            - sqlservr.exe
+            - winword.exe
+            - excel.exe
+            - powerpnt.exe
+            - outlook.exe
+            - wmiprvse.exe
+            - spoolsv.exe
+            - mshta.exe
+            - scrcons.exe
+        - field: object.basename
+          op: iin
+          value:
+            - cmd.exe
+            - powershell.exe
+            - pwsh.exe
+            - wscript.exe
+            - cscript.exe
+            - mshta.exe
+            - sh
+            - bash
+            - dash
+            - zsh
+            - nc
+            - ncat
+            - python
+            - python3
+            - perl
+
+  - id: exec_lolbin_or_admin_abuse
+    version: 2
+    family: EXECUTION
+    relation: [SPAWN, EXEC_COMMAND_OBSERVED]
+    required_fields: [attrs.command_line]
+    context_fields: [subject.display_name, object.display_name]
+    severity: 76
+    rationale: 命令行调用高风险 LOLBins、凭据转储、防线/日志清除或持久化管理工具
+    condition:
+      all:
+        - field: attrs.command_line
+          op: exists
+        - any:
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:certutil(?:\.exe)?\s+.*(?:-urlcache|-decode|-encode)|bitsadmin(?:\.exe)?\s+.*(?:/transfer|/addfile))'
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:vssadmin(?:\.exe)?\s+delete\s+shadows|wbadmin\s+delete|bcdedit\s+.*recoveryenabled\s+no|wevtutil\s+cl\s+|set-mppreference\s+.*-disablerealtimemonitoring\s+\$true|add-mppreference\s+.*-exclusion)'
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:ntdsutil|procdump.*lsass|sekurlsa|mimikatz|rubeus|sharphound|comsvcs\.dll.*minidump|reg\s+save\s+hklm\\(?:sam|system|security))'
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:schtasks(?:\.exe)?\s+/create|sc(?:\.exe)?\s+(?:create|config)\s+|net1?(?:\.exe)?\s+(?:user\s+\S+\s+/add|localgroup\s+administrators))'
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:mshta(?:\.exe)?\s+https?://|regsvr32(?:\.exe)?\s+/s\s+/n\s+/u\s+/i:|rundll32(?:\.exe)?\s+.*(?:javascript:|http://|https://))'
+            - field: attrs.effective_command_line
+              op: iregex
+              value: '(?:chmod\s+(?:\+x|7[0-7]{2})\s+/(?:tmp|dev/shm|var/tmp|run/shm)/|crontab\s+-[er]|useradd\s+|usermod\s+-aG\s+(?:sudo|wheel)|ssh-keygen|authorized_keys|/etc/ld\.so\.preload|setcap\s+|chattr\s+[+-]i|history\s+-c|unset\s+histfile|shred\s+.*(?:/var/log|bash_history))'
+
+  - id: exec_from_writable_temp_dir
+    version: 2
+    family: EXECUTION
+    relation: [SPAWN]
+    required_fields: [object.display_name]
+    context_fields: [subject.display_name, attrs.command_line]
+    severity: 72
+    rationale: 从用户下载/桌面/漫游目录、公共目录或临时可写目录直接启动可执行程序
+    condition:
+      all:
+        - field: object.display_name
+          op: icontains_any
+          value:
+            - '\users\public\'
+            - '\windows\temp\'
+            - '\appdata\local\temp\'
+            - '\appdata\roaming\'
+            - '\downloads\'
+            - '\desktop\'
+            - '/tmp/'
+            - '/dev/shm/'
+            - '/var/tmp/'
+            - '/run/shm/'
+        - not:
+            field: subject.basename
+            op: iin
+            value: [msiexec.exe, trustedinstaller.exe, tiworker.exe, wusa.exe]
+        - not:
+            field: object.display_name
+            op: icontains_any
+            value:
+              - '\google\chrome\'
+              - '\microsoft\edge\'
+              - '\microsoft\onedrive\'
+              - '\microsoft\teams\'
+              - '\mozilla firefox\'
+              - '\zoom\bin\'
+
+  - id: exec_linux_hidden_or_suspicious_binary
+    version: 2
+    family: EXECUTION
+    relation: [SPAWN, EXEC_COMMAND_OBSERVED]
+    required_fields: [object.display_name]
+    context_fields: [subject.display_name, attrs.command_line]
+    severity: 74
+    rationale: Linux 从用户/临时目录执行隐藏点文件或非常规位置二进制载荷
+    condition:
+      any:
+        - field: object.display_name
+          op: regex
+          value: '^/(?:tmp|var/tmp|dev/shm|run/shm|home/[^/]+|root)/\.[^/]+$'
+        - all:
+            - field: attrs.effective_command_line
+              op: exists
+            - any:
+                - field: attrs.effective_command_line
+                  op: iregex
+                  value: '(?:^|[;&|]\s*|(?:ba|da|z)?sh\s+|sudo\s+|nohup\s+|exec\s+)/(?:tmp|var/tmp|dev/shm|run/shm)/\.?[A-Za-z0-9_.-]+(?:\s|$)'
+                - field: attrs.effective_command_line
+                  op: iregex
+                  value: '(?:curl|wget)\s+.*https?://.*(?:-o|-O)\s+/(?:tmp|var/tmp|dev/shm)/'
+            - not:
+                field: attrs.effective_command_line
+                op: iregex
+                value: '/(?:tmp|var/tmp|dev/shm)/[^\s]+\.(?:sql|log|txt|csv|json|xml|gz|tar|bak|pid|lock)(?:\s|$)'
+
+  # ==================== 2. 文件与配置异常 (FILE_CONFIG) ====================
+  - id: file_executable_in_writable_dir
+    version: 2
+    family: FILE_CONFIG
+    relation: [CREATE_FILE, WRITE_FILE]
+    required_fields: [object.display_name]
+    context_fields: [subject.display_name]
+    severity: 68
+    rationale: 在用户下载/桌面/漫游目录、临时公共目录、Web 根目录或 Linux 自启目录创建/写入可执行文件或脚本
+    condition:
+      all:
+        - field: object.display_name
+          op: iendswith_any
+          value: [.exe, .dll, .sys, .ps1, .bat, .cmd, .vbs, .hta, .scr, .jar, .jsp, .php, .aspx, .sh, .so, .elf, .service]
+        - field: object.display_name
+          op: icontains_any
+          value:
+            - '\users\public\'
+            - '\windows\temp\'
+            - '\appdata\local\temp\'
+            - '\appdata\roaming\'
+            - '\downloads\'
+            - '\desktop\'
+            - '\programdata\'
+            - '\inetpub\wwwroot\'
+            - '/tmp/'
+            - '/dev/shm/'
+            - '/var/tmp/'
+            - '/run/shm/'
+            - '/var/www/'
+            - '/etc/systemd/system/'
+            - '/etc/cron'
+        - not:
+            field: subject.basename
+            op: iin
+            value: [msiexec.exe, trustedinstaller.exe, tiworker.exe, wusa.exe, dpkg, apt, apt-get, rpm, yum]
+        - not:
+            field: object.display_name
+            op: icontains_any
+            value:
+              - '\microsoft\windows defender\'
+              - '\google\chrome\'
+              - '\microsoft\edge\'
+              - '\microsoft\onedrive\'
+              - '\microsoft\teams\'
+
+  - id: file_unsigned_or_temp_module_load
+    version: 2
+    family: FILE_CONFIG
+    relation: [LOAD_MODULE]
+    required_fields: [object.display_name]
+    context_fields: [subject.display_name, attrs.signed, attrs.signature_status]
+    severity: 74
+    rationale: 进程加载未签名/签名异常模块，或从用户下载/桌面/漫游/临时可写目录加载动态库
+    condition:
+      any:
+        - all:
+            - field: attrs.signed
+              op: ieq
+              value: 'false'
+            - not:
+                field: object.display_name
+                op: icontains_any
+                value:
+                  - '\windows\system32\'
+                  - '\windows\syswow64\'
+                  - '\windows\winsxs\'
+                  - '\windows\assembly\'
+                  - '\windows\microsoft.net\'
+                  - '\program files\'
+                  - '\program files (x86)\'
+        - field: attrs.signature_status
+          op: iin
+          value: [Invalid, Untrusted, Expired, Revoked]
+        - all:
+            - field: object.display_name
+              op: icontains_any
+              value:
+                - '\users\public\'
+                - '\windows\temp\'
+                - '\appdata\local\temp\'
+                - '\appdata\roaming\'
+                - '\downloads\'
+                - '\desktop\'
+                - '/tmp/'
+                - '/dev/shm/'
+                - '/var/tmp/'
+                - '/run/shm/'
+            - not:
+                field: object.display_name
+                op: icontains_any
+                value:
+                  - '\google\chrome\'
+                  - '\microsoft\edge\'
+                  - '\microsoft\onedrive\'
+                  - '\microsoft\teams\'
+
+  - id: file_dll_sideloading_nonstandard_dir
+    version: 2
+    family: FILE_CONFIG
+    relation: [LOAD_MODULE]
+    required_fields: [subject.display_name, object.display_name]
+    context_fields: [attrs.signed, attrs.signature_status]
+    severity: 78
+    rationale: 位于用户可写目录的进程从非系统目录加载动态库（疑似 DLL 侧加载/劫持）
+    condition:
+      all:
+        - field: object.display_name
+          op: iendswith
+          value: '.dll'
+        - field: subject.display_name
+          op: icontains_any
+          value:
+            - '\downloads\'
+            - '\desktop\'
+            - '\users\public\'
+            - '\windows\temp\'
+            - '\appdata\local\temp\'
+            - '\appdata\roaming\'
+        - not:
+            field: object.display_name
+            op: icontains_any
+            value:
+              - '\windows\system32\'
+              - '\windows\syswow64\'
+              - '\windows\winsxs\'
+              - '\windows\microsoft.net\'
+              - '\windows\globalization\'
+              - '\program files\'
+              - '\program files (x86)\'
+        - not:
+            field: subject.display_name
+            op: icontains_any
+            value:
+              - '\google\chrome\'
+              - '\microsoft\edge\'
+              - '\microsoft\onedrive\'
+              - '\microsoft\teams\'
+
+  - id: file_sensitive_or_log_deletion
+    version: 2
+    family: FILE_CONFIG
+    relation: [DELETE_FILE]
+    required_fields: [object.display_name]
+    context_fields: [subject.display_name]
+    severity: 64
+    rationale: 删除日志、脚本、可执行文件或位于敏感/临时路径的文件，需核实是否为清除痕迹
+    condition:
+      all:
+        - any:
+            - field: object.display_name
+              op: iendswith_any
+              value: [.evtx, .log, .exe, .dll, .ps1, .bat, .sh, .bash_history]
+            - field: object.display_name
+              op: icontains_any
+              value: ['\users\public\', '\windows\temp\', '/var/log/', '/tmp/', '/dev/shm/']
+        - not:
+            field: subject.basename
+            op: iin
+            value: [tiworker.exe, trustedinstaller.exe, msiexec.exe, logrotate, rsyslogd, systemd-journald]
+
+  - id: file_linux_sensitive_config_access
+    version: 2
+    family: FILE_CONFIG
+    relation: [READ_FILE, WRITE_FILE, CREATE_FILE]
+    required_fields: [object.display_name]
+    context_fields: [subject.display_name]
+    severity: 72
+    rationale: 非常规进程读取或篡改 Linux 凭据、特权、预加载或 SSH 持久化关键文件
+    condition:
+      all:
+        - field: object.display_name
+          op: icontains_any
+          value:
+            - '/etc/shadow'
+            - '/etc/gshadow'
+            - '/etc/sudoers'
+            - '/etc/ld.so.preload'
+            - '/.ssh/authorized_keys'
+            - '/.ssh/id_rsa'
+            - '/.ssh/id_ed25519'
+            - '/etc/crontab'
+            - '/etc/cron.d/'
+        - not:
+            field: subject.basename
+            op: iin
+            value: [sshd, sshd-session, sudo, su, login, passwd, chpasswd, usermod, useradd, unix_chkpwd, cron, crond, systemd, pam_timestamp_check, ssh]
+
+  - id: reg_persistence_or_defense_modify
+    version: 2
+    family: FILE_CONFIG
+    relation: [MODIFY_REGISTRY]
+    required_fields: [object.display_name]
+    context_fields: [subject.display_name, attrs.details]
+    severity: 76
+    rationale: 修改 Windows 自启动项、服务映像/DLL、IFEO、Winlogon、LSA 或禁用安全防护相关注册表键
+    condition:
+      all:
+        - any:
+            - field: object.display_name
+              op: icontains_any
+              value:
+                - '\currentversion\run'
+                - '\currentversion\runonce'
+                - '\image file execution options\'
+                - '\currentversion\winlogon\shell'
+                - '\currentversion\winlogon\userinit'
+                - '\currentversion\winlogon\notify'
+                - '\appinit_dlls'
+                - '\control\lsa\'
+                - '\securityproviders\wdigest'
+                - '\windows defender\exclusions'
+                - '\windows defender\real-time protection'
+                - '\control\terminal server\fdenytsconnections'
+            - field: object.display_name
+              op: iregex
+              value: '\\services\\[^\\]+\\(?:imagepath|parameters\\servicedll|failurecommand)(?:$|\\)'
+        - not:
+            field: subject.basename
+            op: iin
+            value: [msiexec.exe, trustedinstaller.exe, tiworker.exe, svchost.exe, services.exe]
+        # 排除 Defender 自身（MsMpEng/MpCmdRun）维护 Windows Defender 注册表键或将禁用位清零（启用实时防护）
+        - not:
+            all:
+              - field: object.display_name
+                op: icontains
+                value: '\windows defender\'
+              - any:
+                  - field: subject.basename
+                    op: iin
+                    value: [msmpeng.exe, mpcmdrun.exe]
+                  - all:
+                      - field: object.display_name
+                        op: icontains
+                        value: 'disablerealtimemonitoring'
+                      - field: attrs.details
+                        op: iregex
+                        value: '^\s*(?:dword\s*\(\s*0x0+\s*\)|0x0+|0)\s*$'
+        # 排除 Windows 内置 SecurityHealthSystray 默认项
+        - not:
+            all:
+              - field: object.display_name
+                op: icontains
+                value: '\currentversion\run\securityhealthsystray'
+              - field: attrs.details
+                op: icontains
+                value: '\windows\system32\securityhealthsystray.exe'
+        # 排除 Winlogon\Shell 写回默认 explorer.exe（精准匹配，不放行追加载荷）
+        - not:
+            all:
+              - field: object.display_name
+                op: iendswith
+                value: '\currentversion\winlogon\shell'
+              - field: attrs.details
+                op: iregex
+                value: '^\s*(?:c:\\windows\\)?explorer\.exe\s*$'
+        # 排除 fDenyTSConnections 置 1（禁用 RDP）
+        - not:
+            all:
+              - field: object.display_name
+                op: icontains
+                value: 'fdenytsconnections'
+              - field: attrs.details
+                op: iregex
+                value: '^\s*(?:dword\s*\(\s*0x0*1\s*\)|0x0*1|1)\s*$'
+
+  # ==================== 3. 进程访问 (PROCESS_ACCESS) ====================
+  - id: proc_open_sensitive_process
+    version: 2
+    family: PROCESS_ACCESS
+    relation: [OPEN_PROCESS]
+    required_fields: [object.basename, attrs.granted_access]
+    context_fields: [subject.display_name, attrs.call_trace]
+    severity: 85
+    rationale: 非授权进程以内存读写、注入或全控权限访问 LSASS 等高敏感系统进程，疑似凭据转储或代码注入
+    condition:
+      all:
+        - field: object.basename
+          op: iin
+          value: [lsass.exe, winlogon.exe, services.exe]
+        - field: attrs.granted_access
+          op: bitmask_any
+          value: '0x0032' # VM_READ(0x10) | VM_WRITE(0x20) | CREATE_THREAD(0x02)
+        - not:
+            field: subject.basename
+            op: iin
+            value: [csrss.exe, wininit.exe, lsass.exe, services.exe, msmpeng.exe, mpcmdrun.exe, taskmgr.exe]
+        # 排除常见系统宿主（svchost/dllhost/wmiprvse）的只读查询掩码 0x1010 / 0x1000 / 0x0040
+        - not:
+            all:
+              - field: subject.basename
+                op: iin
+                value: [svchost.exe, dllhost.exe, wmiprvse.exe]
+              - field: attrs.granted_access
+                op: iin
+                value: ['0x1010', '0x1000', '0x0040', '0x1040', '0x1400']
+
+  - id: proc_remote_thread_create
+    version: 2
+    family: PROCESS_ACCESS
+    relation: [REMOTE_THREAD_CREATE]
+    required_fields: [subject.basename, object.basename]
+    context_fields: [attrs.start_module, attrs.start_function]
+    severity: 82
+    rationale: 非典型系统进程向其他进程创建远程线程，疑似代码注入或进程迁移
+    condition:
+      all:
+        - not:
+            field: subject.basename
+            op: iin
+            value: [csrss.exe, wininit.exe, services.exe, lsass.exe, winlogon.exe, smss.exe, msmpeng.exe, mpcmdrun.exe]
+        # 排除已知 Windows System32 内部常规宿主通信组合
+        - not:
+            all:
+              - field: subject.display_name
+                op: icontains
+                value: '\windows\system32\'
+              - any:
+                  - all:
+                      - field: subject.basename
+                        op: ieq
+                        value: searchindexer.exe
+                      - field: object.basename
+                        op: ieq
+                        value: searchprotocolhost.exe
+                  - all:
+                      - field: subject.basename
+                        op: ieq
+                        value: svchost.exe
+                      - field: object.basename
+                        op: iin
+                        value: [taskhostw.exe, runtimebroker.exe]
+                  - all:
+                      - field: subject.basename
+                        op: ieq
+                        value: taskhostw.exe
+                      - field: object.basename
+                        op: ieq
+                        value: runtimebroker.exe
+                  - all:
+                      - field: subject.basename
+                        op: ieq
+                        value: wmiprvse.exe
+                      - field: object.basename
+                        op: ieq
+                        value: svchost.exe
+                  - all:
+                      - field: subject.basename
+                        op: ieq
+                        value: dllhost.exe
+                      - field: object.basename
+                        op: iin
+                        value: [explorer.exe, winlogon.exe]
+
+  # ==================== 4. 外联与网络异常 (NETWORK) ====================
+  - id: net_outbound_public_nonstandard_port
+    version: 2
+    family: NETWORK
+    relation: [CONNECT, CONNECT_ATTEMPT, NETWORK_CONNECT]
+    required_fields: [attrs.dst_ip, attrs.dst_port]
+    context_fields: [subject.display_name, attrs.direction]
+    severity: 68
+    rationale: 主机进程或网络流向公网 IP 发起非常规端口出站连接，疑似 C2 通信或数据回传
+    condition:
+      all:
+        - field: attrs.dst_ip
+          op: is_public_ip
+        - field: attrs.dst_port
+          op: not_in
+          value: [25, 53, 80, 123, 443, 465, 587]
+        - not:
+            field: attrs.direction
+            op: ieq
+            value: inbound
+
+  - id: net_script_or_temp_process_outbound
+    version: 2
+    family: NETWORK
+    relation: [CONNECT, CONNECT_ATTEMPT, NETWORK_CONNECT]
+    required_fields: [subject.basename, attrs.dst_ip]
+    context_fields: [subject.display_name, attrs.dst_port]
+    severity: 76
+    rationale: 脚本解释器、LOLBins 或位于用户可写/下载/临时目录的进程发起对外网络连接
+    condition:
+      all:
+        - not:
+            field: attrs.direction
+            op: ieq
+            value: inbound
+        - any:
+            - field: subject.basename
+              op: iin
+              value:
+                - powershell.exe
+                - pwsh.exe
+                - cmd.exe
+                - wscript.exe
+                - cscript.exe
+                - mshta.exe
+                - certutil.exe
+                - bitsadmin.exe
+                - rundll32.exe
+                - regsvr32.exe
+                - curl
+                - curl.exe
+                - wget
+                - nc
+                - ncat
+                - socat
+                - python
+                - python3
+            - all:
+                - field: subject.display_name
+                  op: icontains_any
+                  value:
+                    - '\users\public\'
+                    - '\windows\temp\'
+                    - '\appdata\local\temp\'
+                    - '\appdata\roaming\'
+                    - '\downloads\'
+                    - '\desktop\'
+                    - '/tmp/'
+                    - '/dev/shm/'
+                    - '/var/tmp/'
+                    - '/run/shm/'
+                - not:
+                    field: subject.display_name
+                    op: icontains_any
+                    value:
+                      - '\google\chrome\'
+                      - '\microsoft\edge\'
+                      - '\microsoft\onedrive\'
+                      - '\microsoft\teams\'
+
+  - id: net_suspicious_dns_query
+    version: 2
+    family: NETWORK
+    relation: [DNS_QUERY]
+    required_fields: [object.display_name]
+    context_fields: [attrs.qtype_name, attrs.rcode_name]
+    severity: 64
+    rationale: DNS 查询呈现超长域名或非常规记录类型（TXT/NULL/ANY），需排查 DNS 隧道或 C2
+    condition:
+      all:
+        - not:
+            field: object.display_name
+            op: iendswith_any
+            value: [.in-addr.arpa, .ip6.arpa, .local]
+        - any:
+            - field: object.display_name
+              op: len_gt
+              value: 60
+            - field: attrs.qtype_name
+              op: iin
+              value: [TXT, 'NULL', ANY]
+
+  - id: net_tls_missing_sni_or_legacy
+    version: 2
+    family: NETWORK
+    relation: [TLS_HANDSHAKE]
+    required_fields: [attrs.version]
+    context_fields: [attrs.server_name, attrs.established]
+    severity: 60
+    rationale: TLS 握手缺失 SNI（可能为直连 IP 的加密通道）或使用已淘汰的旧版协议
+    condition:
+      any:
+        - field: attrs.server_name
+          op: not_exists
+        - field: attrs.version
+          op: iin
+          value: [SSLv2, SSLv3, TLSv10, TLSv11]
+
+  - id: net_cert_self_signed_or_ip_cn
+    version: 2
+    family: NETWORK
+    relation: [CERT_OBSERVED]
+    required_fields: [attrs.subject]
+    context_fields: [attrs.issuer, attrs.fingerprint]
+    severity: 74
+    rationale: TLS 证书使用裸 IP 作为 CN、为非 CA 自签名叶证书或验证失败，常见于 C2 隐蔽通道
+    condition:
+      any:
+        - field: attrs.cert_has_bare_ip_cn
+          op: eq
+          value: true
+        - field: attrs.cert_is_self_signed_leaf
+          op: eq
+          value: true
+        - field: attrs.cert_validation_failed
+          op: eq
+          value: true
+
+  # ==================== 5. 认证异常 (AUTH) ====================
+  - id: auth_explicit_credential_use
+    version: 2
+    family: AUTH
+    relation: [EXPLICIT_CREDENTIAL_USE]
+    required_fields: [subject.basename, object.display_name]
+    context_fields: [attrs.target_server_name, attrs.network_address]
+    severity: 76
+    rationale: 非常规系统进程使用显式凭据（Security 4648），疑似横向移动或凭据滥用
+    condition:
+      all:
+        - not:
+            field: subject.basename
+            op: iin
+            value: [winlogon.exe, services.exe, lsass.exe, svchost.exe]
+
+  - id: auth_kerberos_rc4_or_failure
+    version: 2
+    family: AUTH
+    relation: [SERVICE_TICKET, KERBEROS_TGT, AUTH_FAILURE]
+    required_fields: [edge.relation]
+    context_fields: [subject.display_name, object.display_name, attrs.ticket_encryption_type, attrs.status]
+    severity: 70
+    rationale: Kerberos 认证失败或针对非基础服务账号请求 RC4(0x17) 票据，需排查 Kerberoasting 或密码喷洒
+    condition:
+      any:
+        - field: edge.relation
+          op: eq
+          value: AUTH_FAILURE
+        - field: edge.outcome
+          op: eq
+          value: failure
+        - all:
+            - field: edge.relation
+              op: eq
+              value: SERVICE_TICKET
+            - field: attrs.ticket_encryption_type
+              op: ieq
+              value: '0x17'
+            - not:
+                field: object.display_name
+                op: iendswith
+                value: '$'
+            - not:
+                field: object.display_name
+                op: istartswith
+                value: 'krbtgt'
+            # 排除域内常规基础设施 SPN（ldap/host/cifs/dns）的默认 RC4 票据噪声
+            - not:
+                field: object.display_name
+                op: iregex
+                value: '^(?:ldap|host|cifs|dns|rpcss|gc)/'
+
+  - id: auth_remote_login_failure
+    version: 2
+    family: AUTH
+    relation: [LOGIN_FAILED]
+    required_fields: [subject.display_name]
+    context_fields: [attrs.src_ip, attrs.auth_method]
+    severity: 62
+    rationale: 远程登录认证失败，需排查暴力破解或凭据喷洒
+    condition:
+      any:
+        - field: attrs.src_ip
+          op: exists
+        - field: object.attrs.src_ip
+          op: exists
+
+  # ==================== 6. Web / 邮件异常 (WEB_MAIL) ====================
+  - id: web_suspicious_request_pattern
+    version: 2
+    family: WEB_MAIL
+    relation: [HTTP_REQUEST, HTTP_REQUEST_OBSERVED]
+    required_fields: [attrs.uri]
+    context_fields: [attrs.method, attrs.status_code, attrs.user_agent]
+    severity: 74
+    rationale: HTTP 请求包含路径穿越、命令/SQL 注入、JNDI/SSRF、Webshell 上传或专业攻击扫描器特征
+    condition:
+      any:
+        - field: attrs.uri
+          op: iregex
+          value: '(?:\.\./|%2e%2e|%252e|/etc/passwd|/etc/shadow|win\.ini|boot\.ini|\bcmd=|\bexec=|system\(|passthru\(|shell_exec\(|union(?:\s|%20|\+)+select|\$\{jndi:|<script|webshell|shell\.php|169\.254\.169\.254)'
+        - field: attrs.user_agent
+          op: iregex
+          value: '(?:sqlmap|nikto|nmap|masscan|gobuster|ffuf|dirbuster|hydra|metasploit|nuclei|nessus|zgrab|acunetix|burp|cobalt|meterpreter|\$\{jndi:)'
+        - all:
+            - field: attrs.method
+              op: ieq
+              value: POST
+            - field: attrs.uri
+              op: iregex
+              value: '\.(?:php|jsp|jspx|asp|aspx|cgi|sh)(?:\?|$)'
+
+  - id: file_transfer_executable_or_pe
+    version: 2
+    family: WEB_MAIL
+    relation: [TRANSFER_FILE, PE_OBSERVED]
+    required_fields: [edge.relation]
+    context_fields: [attrs.filename, attrs.mime_type, attrs.source_proto]
+    severity: 68
+    rationale: 网络流中传输可执行文件、脚本、压缩包或观测到 PE 载荷
+    condition:
+      any:
+        - field: edge.relation
+          op: eq
+          value: PE_OBSERVED
+        - field: attrs.filename
+          op: iendswith_any
+          value: [.exe, .dll, .ps1, .bat, .cmd, .vbs, .hta, .scr, .sh, .elf, .jar, .iso, .zip, .7z, .rar, .docm, .xlsm]
+        - field: attrs.mime_type
+          op: icontains_any
+          value: [x-dosexec, x-executable, x-sharedlib, x-msdownload, x-sh, x-shellscript]
+
+  - id: mail_with_attachment_transfer
+    version: 2
+    family: WEB_MAIL
+    relation: [SMTP_MESSAGE]
+    required_fields: [attrs.fuids]
+    context_fields: [attrs.helo, attrs.to, attrs.rcptto]
+    severity: 64
+    rationale: SMTP 邮件事务携带文件附件（FUID 非空），需排查钓鱼投递
+    condition:
+      field: attrs.fuids
+      op: len_gt
+      value: 0
+
+  # ==================== 7. 局部组合序列 (PATTERN) ====================
+  - id: pattern_file_write_then_load
+    version: 2
+    family: PATTERN
+    relation: [CREATE_FILE, WRITE_FILE]
+    matcher: file_version_then_load
+    parameters:
+      max_seconds: 600
+    severity: 78
+    rationale: 文件创建或修改后在 10 分钟内被同主机进程加载，需核实是否为 DLL 侧加载或恶意模块投放
+
+  - id: pattern_file_write_then_spawn
+    version: 2
+    family: PATTERN
+    relation: [CREATE_FILE, WRITE_FILE]
+    matcher: file_write_then_spawn
+    parameters:
+      max_seconds: 600
+    severity: 82
+    rationale: 文件创建或写入后在 10 分钟内被同主机直接作为新进程执行，疑似载荷落地执行
+
+  - id: pattern_auth_fail_then_success
+    version: 2
+    family: PATTERN
+    relation: [LOGIN]
+    matcher: auth_fail_then_success
+    parameters:
+      max_seconds: 300
+      min_failures: 2
+    severity: 78
+    rationale: 短时间内多次认证失败后成功登录，疑似暴力破解或凭据撞库得手
+
+  - id: pattern_login_then_suspicious_spawn
+    version: 2
+    family: PATTERN
+    relation: [LOGIN]
+    matcher: login_then_suspicious_spawn
+    parameters:
+      max_seconds: 300
+    severity: 74
+    rationale: 非系统账户登录后短时间内在同一会话由异常父进程启动 Shell、带可疑参数或执行非常规目录程序
+
+  - id: pattern_network_to_file_write
+    version: 2
+    family: PATTERN
+    relation: [CREATE_FILE, WRITE_FILE]
+    matcher: network_to_file_write
+    parameters:
+      max_seconds: 120
+    severity: 78
+    rationale: 同一进程在发起网络外联后 2 分钟内创建或写入可执行/脚本文件，疑似下载落地载荷
+
+  - id: pattern_tls_no_sni_anomalous_cert
+    version: 2
+    family: PATTERN
+    relation: [TLS_HANDSHAKE]
+    matcher: tls_no_sni_anomalous_cert
+    parameters: {}
+    severity: 84
+    rationale: 缺失 SNI 或裸 IP SNI 的 TLS 握手关联到裸 IP CN 或自签名异常证书，高度疑似隐蔽 C2 加密通道

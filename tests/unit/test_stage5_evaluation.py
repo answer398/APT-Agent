@@ -130,8 +130,8 @@ def test_stage5_offline_diagnose_funnel_and_markdown(tmp_path: Path) -> None:
     report = build_scenario_db(sc_dir, build_dir, enable_fts5=False, run_benchmark=False)
     assert report.status == "PUBLISHED"
     db_path = build_dir / "provenance.sqlite"
-    run_rule_detection(db_path, feature_version="v1", persist=True)
-    compute_edge_features(db_path, feature_version="v1", persist=True, top_k_per_relation=0)
+    run_rule_detection(db_path, feature_version="v3", persist=True)
+    compute_edge_features(db_path, feature_version="v3", persist=True, top_k_per_relation=0)
 
     # 构造模拟运行库：边 1 在 ATTACK，边 2 被留在 CONTEXT，边 3 未覆盖
     run_db_path = tmp_path / "run.sqlite"
@@ -140,7 +140,7 @@ def test_stage5_offline_diagnose_funnel_and_markdown(tmp_path: Path) -> None:
             run_id="r_e5",
             scenario_id="BLIND-E5",
             build_id=report.build_id,
-            feature_version="v1",
+            feature_version="v3",
             config_hash="cfg",
         )
         gid, _ = rs.commit_seed_decision(

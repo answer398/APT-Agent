@@ -89,6 +89,7 @@ def default_analyze_scenario(
         run_rule_detection(
             db_path,
             feature_version=ctx.config.detection.feature_version,
+            enable_external_kb=ctx.config.detection.enable_external_kb,
             persist=True,
         )
         compute_edge_features(

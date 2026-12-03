@@ -19,6 +19,8 @@ from submission_agent.provenance.models import ModelResponse, ModelUsage
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 ReasoningEffort = Literal["low", "medium", "high", "max"]
 ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high", "max"})
+VENDOR_PREFIXED_MODEL_NAME = f"z-ai/{FIXED_MODEL_NAME}"
+ALLOWED_WIRE_MODELS = frozenset({FIXED_MODEL_NAME, VENDOR_PREFIXED_MODEL_NAME})
 
 
 def parse_allowed_models(raw_value: str | None) -> list[str]:
@@ -39,9 +41,29 @@ def parse_allowed_models(raw_value: str | None) -> list[str]:
     return []
 
 
-def has_required_model(env: Mapping[str, str] | None = None) -> bool:
+def resolve_wire_model(env: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
+    """解析固定模型的线协议名（严格白名单：glm-5.3-flash 或厂商前缀 z-ai/glm-5.3-flash）。"""
     environ = os.environ if env is None else env
-    return FIXED_MODEL_NAME in parse_allowed_models(environ.get("OPENAI_MODEL"))
+    allowed = parse_allowed_models(environ.get("OPENAI_MODEL"))
+    override = environ.get("PROVENANCE_WIRE_MODEL", "").strip()
+    if override:
+        if override not in ALLOWED_WIRE_MODELS:
+            allowed_str = ", ".join(sorted(ALLOWED_WIRE_MODELS))
+            return None, f"PROVENANCE_WIRE_MODEL 仅允许 [{allowed_str}]，拒绝 {override!r}"
+        if not any(model in ALLOWED_WIRE_MODELS for model in allowed):
+            return None, f"OPENAI_MODEL 未包含固定模型 {FIXED_MODEL_NAME}"
+        return override, None
+
+    if FIXED_MODEL_NAME in allowed:
+        return FIXED_MODEL_NAME, None
+    if VENDOR_PREFIXED_MODEL_NAME in allowed:
+        return VENDOR_PREFIXED_MODEL_NAME, None
+    return None, f"OPENAI_MODEL 未包含固定模型 {FIXED_MODEL_NAME}"
+
+
+def has_required_model(env: Mapping[str, str] | None = None) -> bool:
+    wire_model, err = resolve_wire_model(env)
+    return wire_model is not None and err is None
 
 
 def estimate_prompt_tokens(messages: list[dict[str, str]]) -> int:
@@ -206,14 +228,18 @@ class ModelClient:
         *,
         available: bool = True,
         unavailable_reason: str | None = None,
+        wire_model: str = FIXED_MODEL_NAME,
     ) -> None:
         if model_config.name != FIXED_MODEL_NAME:
             raise ValueError(f"模型名称必须固定为 {FIXED_MODEL_NAME}")
+        if wire_model not in ALLOWED_WIRE_MODELS:
+            raise ValueError(f"线协议模型名称仅允许 {sorted(ALLOWED_WIRE_MODELS)}，收到 {wire_model!r}")
         self._config = model_config
         self._budget = budget
         self._backend = backend
         self._available = available and backend is not None
         self._unavailable_reason = unavailable_reason
+        self._wire_model = wire_model
 
     @classmethod
     def from_env(
@@ -236,15 +262,15 @@ class ModelClient:
         environ = os.environ if env is None else env
         base_url = environ.get("OPENAI_BASE_URL", "").strip()
         api_key = environ.get("OPENAI_API_KEY", "").strip()
-        allowed = parse_allowed_models(environ.get("OPENAI_MODEL"))
 
-        if FIXED_MODEL_NAME not in allowed:
+        wire_model, wire_err = resolve_wire_model(environ)
+        if wire_err is not None or wire_model is None:
             return cls(
                 model_config=model_config,
                 budget=budget,
                 backend=None,
                 available=False,
-                unavailable_reason=f"OPENAI_MODEL 未包含固定模型 {FIXED_MODEL_NAME}",
+                unavailable_reason=wire_err or f"OPENAI_MODEL 未包含固定模型 {FIXED_MODEL_NAME}",
             )
         if not base_url or not api_key:
             return cls(
@@ -259,6 +285,7 @@ class ModelClient:
             budget=budget,
             backend=OpenAICompatibleBackend(base_url=base_url, api_key=api_key),
             available=True,
+            wire_model=wire_model,
         )
 
     @property
@@ -268,6 +295,10 @@ class ModelClient:
     @property
     def unavailable_reason(self) -> str | None:
         return self._unavailable_reason
+
+    @property
+    def wire_model(self) -> str:
+        return self._wire_model
 
     def complete_json(
         self,
@@ -303,13 +334,26 @@ class ModelClient:
         acc_cost = 0.0
         acc_est_cost = 0.0
         acc_usage_complete = True
+        acc_api_calls = 0
         any_usage = False
+
+        def _make_usage() -> ModelUsage:
+            return ModelUsage(
+                prompt_tokens=acc_prompt if any_usage else None,
+                completion_tokens=acc_completion if any_usage else None,
+                reasoning_tokens=acc_reasoning if any_usage else None,
+                usage_complete=acc_usage_complete,
+                cost_cny=round(acc_cost, 6),
+                estimated_cost_cny=round(acc_est_cost, 6),
+                api_calls=acc_api_calls,
+            )
 
         for _ in range(attempts):
             timeout = self._budget.effective_timeout(self._config.timeout_seconds, scenario_deadline)
             if timeout <= 0.0:
                 return ModelResponse(
                     model=FIXED_MODEL_NAME,
+                    usage=_make_usage(),
                     ok=False,
                     degraded=True,
                     error="剩余时间不足，已跳过模型调用",
@@ -325,14 +369,16 @@ class ModelClient:
             except BudgetExhaustedError as exc:
                 return ModelResponse(
                     model=FIXED_MODEL_NAME,
+                    usage=_make_usage(),
                     ok=False,
                     degraded=True,
                     error=str(exc),
                 )
+            acc_api_calls += 1
 
             try:
                 reply = self._backend.complete(
-                    model=FIXED_MODEL_NAME,
+                    model=self._wire_model,
                     messages=messages,
                     max_tokens=max_tokens,
                     reasoning_effort=effort,
@@ -372,14 +418,7 @@ class ModelClient:
                 acc_est_cost += settled_cost
                 acc_usage_complete = False
 
-            usage = ModelUsage(
-                prompt_tokens=acc_prompt if any_usage else None,
-                completion_tokens=acc_completion if any_usage else None,
-                reasoning_tokens=acc_reasoning if any_usage else None,
-                usage_complete=acc_usage_complete,
-                cost_cny=round(acc_cost, 6),
-                estimated_cost_cny=round(acc_est_cost, 6),
-            )
+            usage = _make_usage()
 
             try:
                 raw_json = _extract_json_text(reply.content)
@@ -410,6 +449,7 @@ class ModelClient:
                 usage_complete=acc_usage_complete,
                 cost_cny=round(acc_cost, 6),
                 estimated_cost_cny=round(acc_est_cost, 6),
+                api_calls=acc_api_calls,
             ),
             ok=False,
             degraded=True,

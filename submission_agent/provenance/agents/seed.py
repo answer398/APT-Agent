@@ -12,7 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from submission_agent.provenance.agents.model_client import ModelClient
-from submission_agent.provenance.config import AppConfig, FIXED_MODEL_NAME, load_config
+from submission_agent.provenance.config import FIXED_MODEL_NAME, AppConfig, load_config
 from submission_agent.provenance.detection.ranking import SeedCandidate, rank_seed_candidates
 from submission_agent.provenance.storage.repository import ProvenanceRepository
 from submission_agent.provenance.storage.run_store import RunStore
@@ -146,7 +146,7 @@ def load_seed_prompt() -> tuple[str, str]:
 
 
 def _format_candidate_for_prompt(c: SeedCandidate) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "edge_id": c.edge_id,
         "relation": c.relation,
         "subject": {"id": c.subject_id, "name": c.subject_name},
@@ -161,6 +161,7 @@ def _format_candidate_for_prompt(c: SeedCandidate) -> dict[str, Any]:
             "rule": c.rule_score,
             "rarity": c.rarity_score,
             "context": c.context_score,
+            "cluster": c.cluster_score,
         },
         "rule_ids": c.rule_ids,
         "signature": c.signature,
@@ -169,6 +170,13 @@ def _format_candidate_for_prompt(c: SeedCandidate) -> dict[str, Any]:
         "evidence_count": c.evidence_count,
         "attrs": c.key_attrs,
     }
+    if c.cluster_key:
+        payload["cluster_key"] = c.cluster_key
+        payload["cluster_distinct_sigs"] = c.cluster_distinct_sigs
+        payload["cluster_distinct_rels"] = c.cluster_distinct_rels
+    if c.cluster_members:
+        payload["cluster_members"] = c.cluster_members
+    return payload
 
 
 def _validate_batch_decisions(
@@ -267,7 +275,7 @@ class SeedAgent:
                 scenario_deadline=scenario_deadline,
                 scenario_cost_cap=scenario_cost_cap,
             )
-            summary.model_calls += 1
+            summary.model_calls += int(resp.usage.api_calls)
             if resp.usage.prompt_tokens is not None:
                 summary.prompt_tokens += resp.usage.prompt_tokens
             if resp.usage.completion_tokens is not None:
@@ -345,6 +353,11 @@ class SeedAgent:
 
         cand_by_id = {c.edge_id: c for c in candidates}
         allowed_support_ids: set[int] = set(cand_by_id.keys())
+        for c in candidates:
+            for member in c.cluster_members:
+                mid = member.get("edge_id")
+                if isinstance(mid, int):
+                    allowed_support_ids.add(mid)
         final_decisions: dict[int, SeedDecisionItem] = {}
         pending: list[SeedCandidate] = list(candidates)
         context_bundle: list[dict[str, Any]] = []
@@ -449,19 +462,58 @@ class SeedAgent:
             operation_key=op_key,
         )
 
-        for dec in ordered_decisions:
+        max_active_graphs = self._config.seed.max_active_graphs
+        soft_uncertain_threshold = max(1, max_active_graphs // 2)
+        active_graph_count = len(
+            self._run_store.list_graphs(self._run_id, statuses=["ACTIVE"])
+        )
+
+        # 优先提交 SUSPICIOUS 再提交 UNCERTAIN，确保活跃图配额先服务高可信种子而非被低置信度不确定种子抢占
+        commit_order = sorted(
+            ordered_decisions,
+            key=lambda d: (
+                0 if d.verdict == "SUSPICIOUS" else (1 if d.verdict == "UNCERTAIN" else 2),
+                0 if d.confidence == "HIGH" else (1 if d.confidence == "MEDIUM" else 2),
+                -cand_by_id[d.edge_id].rank_score,
+                d.edge_id,
+            ),
+        )
+
+        for dec in commit_order:
             cand = cand_by_id[dec.edge_id]
             summary.verdict_counts[dec.verdict] = summary.verdict_counts.get(dec.verdict, 0) + 1
 
-            # SUSPICIOUS 高优先级建追踪任务；有明确假设或问题的 UNCERTAIN 低优先级建追踪任务；BENIGN 不建任务
+            # 活跃子图膨胀控制：
+            # - HIGH/MEDIUM 的 SUSPICIOUS 始终允许建图追踪，防止真攻击被早先噪声挤出；
+            # - LOW 的 SUSPICIOUS 在达到 max_active_graphs 后仅高风险边建图；
+            # - UNCERTAIN 在活跃图数 >= max_active_graphs 时不再新建追踪图（仍持久化种子决策，供 Audit RESEED 复核）；
+            #   在活跃图数达到一半阈值后，要求非 LOW 置信度或较强确定性信号（rank/cluster >= 45）才建图。
             has_investigative_value = bool(dec.hypothesis or dec.questions)
-            should_trace = dec.verdict == "SUSPICIOUS" or (
-                dec.verdict == "UNCERTAIN" and has_investigative_value
-            )
             if dec.verdict == "SUSPICIOUS":
-                priority = round(min(100.0, cand.rank_score + 20.0), 2)
+                should_trace = (
+                    dec.confidence in ("HIGH", "MEDIUM")
+                    or active_graph_count < max_active_graphs
+                    or cand.rank_score >= 60.0
+                    or cand.cluster_score >= 60.0
+                )
+            elif dec.verdict == "UNCERTAIN" and has_investigative_value:
+                if active_graph_count >= max_active_graphs:
+                    should_trace = False
+                elif active_graph_count >= soft_uncertain_threshold:
+                    should_trace = (
+                        dec.confidence != "LOW"
+                        or cand.rank_score >= 45.0
+                        or cand.cluster_score >= 45.0
+                    )
+                else:
+                    should_trace = True
+            else:
+                should_trace = False
+
+            if dec.verdict == "SUSPICIOUS":
+                priority = round(min(100.0, max(cand.rank_score, cand.cluster_score) + 20.0), 2)
             elif dec.verdict == "UNCERTAIN":
-                priority = round(max(10.0, cand.rank_score * 0.6), 2)
+                priority = round(max(10.0, max(cand.rank_score, cand.cluster_score) * 0.6), 2)
             else:
                 priority = 0.0
 
@@ -482,6 +534,8 @@ class SeedAgent:
                     "rule_score": cand.rule_score,
                     "rarity_score": cand.rarity_score,
                     "context_score": cand.context_score,
+                    "cluster_score": cand.cluster_score,
+                    "cluster_key": cand.cluster_key,
                     "signature": cand.signature,
                 },
                 model=FIXED_MODEL_NAME,
@@ -491,6 +545,7 @@ class SeedAgent:
             )
             if gid is not None:
                 summary.created_graphs += 1
+                active_graph_count += 1
             summary.created_trace_tasks += len(task_ids)
 
         summary.total_candidates_evaluated += len(ordered_decisions)

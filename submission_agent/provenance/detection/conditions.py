@@ -86,6 +86,17 @@ def _parse_int_maybe_hex(value: Any) -> int | None:
     return None
 
 
+_RFC5737_TEST_NETS = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+)
+
+
+def _is_rfc5737_test_net(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _RFC5737_TEST_NETS)
+
+
 def _parse_ip(value: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -219,18 +230,25 @@ def _eval_leaf(
         ok = len(actual) >= int(expected) if hasattr(actual, "__len__") else False
     elif op == "is_private_ip":
         ip = _parse_ip(actual)
-        ok = bool(ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local))
+        ok = bool(
+            ip is not None
+            and not _is_rfc5737_test_net(ip)
+            and (ip.is_private or ip.is_loopback or ip.is_link_local)
+        )
     elif op == "is_public_ip":
         ip = _parse_ip(actual)
         ok = bool(
             ip is not None
-            and not (
-                ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_multicast
-                or ip.is_reserved
-                or ip.is_unspecified
+            and (
+                _is_rfc5737_test_net(ip)
+                or not (
+                    ip.is_private
+                    or ip.is_loopback
+                    or ip.is_link_local
+                    or ip.is_multicast
+                    or ip.is_reserved
+                    or ip.is_unspecified
+                )
             )
         )
     elif op in {"bitmask_any", "bitmask_all"}:

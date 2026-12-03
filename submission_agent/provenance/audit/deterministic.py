@@ -31,6 +31,60 @@ _BUDGET_STOP_MARKERS = (
     "MODEL_UNAVAILABLE",
     "COST_EXHAUSTED",
 )
+# 纯进程同实例因果连接类型：两端点必须共享已解析 PROCESS 实例
+_PURE_PROCESS_LINK_TYPES = frozenset(
+    {
+        "PROCESS_LIFECYCLE",
+        "PROCESS_ACTIVITY",
+        "PROCESS_ACTIVITY_UNKNOWN_TIME",
+        "PROCESS_ACCESS",
+        "PROCESS_ACCESSED_BY",
+        "PROCESS_CREATE",
+        "PROCESS_TERMINATE",
+        "SAME_PROCESS",
+    }
+)
+# 跨层因果连接特征词（如 PROCESS_INITIATED_FLOW / NETWORK_TO_PROCESS / SESSION_AUTH / FILE_EXECUTION）
+_CROSS_LAYER_LINK_MARKERS = (
+    "FLOW",
+    "NETWORK",
+    "NET",
+    "TLS",
+    "HTTP",
+    "DNS",
+    "CERT",
+    "SESSION",
+    "AUTH",
+    "LOGIN",
+    "FILE",
+    "MODULE",
+    "REGISTRY",
+    "HOST",
+    "TRANSFER",
+    "INITIATED",
+)
+_STRONG_FACT_LINK_TYPES = frozenset(
+    {
+        "SAME_FLOW",
+        "SAME_FILE_TRANSFER",
+        "DNS_TO_FLOW",
+        "FILE_VERSION_CANDIDATE",
+        "NETWORK_TO_AUTH",
+    }
+)
+_FLOW_TIME_TOLERANCE_US = 5_000_000
+
+
+def _is_pure_process_link(link_type: str) -> bool:
+    """区分纯进程同实例连接（强制共享 PROCESS 实例）与跨层因果连接。"""
+    upper = str(link_type or "").strip().upper()
+    if upper in _PURE_PROCESS_LINK_TYPES:
+        return True
+    if "PROCESS" not in upper:
+        return False
+    if "_TO_" in upper or any(marker in upper for marker in _CROSS_LAYER_LINK_MARKERS):
+        return False
+    return True
 
 
 def _unique(values: list[Any]) -> list[Any]:
@@ -281,11 +335,29 @@ class DeterministicAuditor:
                     entity_ids.add(int(edge[key]))
         entities = self._repo.get_entities_batch(sorted(entity_ids))
         process_cache: dict[int, dict[str, Any] | None] = {}
+        flow_cache: dict[int, dict[str, Any] | None] = {}
+        fact_links_cache: dict[int, list[dict[str, Any]]] = {}
+        file_versions_cache: dict[int, list[dict[str, Any]]] = {}
 
         def process(entity_id: int) -> dict[str, Any] | None:
             if entity_id not in process_cache:
                 process_cache[entity_id] = self._repo.get_process_instance(entity_id)
             return process_cache[entity_id]
+
+        def get_flow_cached(flow_id: int) -> dict[str, Any] | None:
+            if flow_id not in flow_cache:
+                flow_cache[flow_id] = self._repo.get_flow(flow_id)
+            return flow_cache[flow_id]
+
+        def get_fact_links_cached(eid: int) -> list[dict[str, Any]]:
+            if eid not in fact_links_cache:
+                fact_links_cache[eid] = self._repo.find_links(eid, direction="both", limit=50)["items"]
+            return fact_links_cache[eid]
+
+        def get_file_versions_cached(file_eid: int) -> list[dict[str, Any]]:
+            if file_eid not in file_versions_cache:
+                file_versions_cache[file_eid] = self._repo.get_file_versions(file_eid)
+            return file_versions_cache[file_eid]
 
         def edge_process_ids(edge: dict[str, Any]) -> set[int]:
             return {
@@ -293,6 +365,135 @@ class DeterministicAuditor:
                 for key in ("subject_id", "object_id")
                 if entities.get(int(edge[key]), {}).get("type") == "PROCESS"
             }
+
+        def edge_session_ids(edge: dict[str, Any]) -> set[int]:
+            out: set[int] = set()
+            if edge.get("session_id") is not None:
+                out.add(int(edge["session_id"]))
+            for key in ("subject_id", "object_id"):
+                if entities.get(int(edge[key]), {}).get("type") == "SESSION":
+                    out.add(int(edge[key]))
+            return out
+
+        def edge_flow_ids(edge: dict[str, Any]) -> set[int]:
+            out: set[int] = set()
+            if edge.get("flow_id") is not None:
+                out.add(int(edge["flow_id"]))
+            for key in ("subject_id", "object_id"):
+                if entities.get(int(edge[key]), {}).get("type") == "FLOW":
+                    out.add(int(edge[key]))
+            return out
+
+        def edge_flow_info(edge: dict[str, Any]) -> dict[str, Any] | None:
+            for fid in sorted(edge_flow_ids(edge)):
+                fl = get_flow_cached(fid)
+                if fl is not None and (fl.get("src_ip") or fl.get("dst_ip")):
+                    return {
+                        "src_ip": fl.get("src_ip"),
+                        "src_port": fl.get("src_port"),
+                        "dst_ip": fl.get("dst_ip"),
+                        "dst_port": fl.get("dst_port"),
+                        "proto": str(fl.get("proto")).lower() if fl.get("proto") else None,
+                        "start_us": fl.get("start_us"),
+                        "end_us": fl.get("end_us"),
+                    }
+                ent = entities.get(fid)
+                ent_attrs = ent.get("attrs") if isinstance(ent, dict) else None
+                if isinstance(ent_attrs, dict) and (ent_attrs.get("src_ip") or ent_attrs.get("dst_ip")):
+                    return {
+                        "src_ip": ent_attrs.get("src_ip"),
+                        "src_port": ent_attrs.get("src_port"),
+                        "dst_ip": ent_attrs.get("dst_ip"),
+                        "dst_port": ent_attrs.get("dst_port"),
+                        "proto": str(ent_attrs.get("proto")).lower() if ent_attrs.get("proto") else None,
+                        "start_us": edge.get("start_us"),
+                        "end_us": edge.get("end_us"),
+                    }
+            attrs = edge.get("attrs") if isinstance(edge.get("attrs"), dict) else {}
+            flow_sub = attrs.get("flow") if isinstance(attrs.get("flow"), dict) else {}
+            src_ip = attrs.get("src_ip") or flow_sub.get("src_ip")
+            dst_ip = attrs.get("dst_ip") or flow_sub.get("dst_ip")
+            if src_ip or dst_ip:
+                proto_raw = attrs.get("proto") or flow_sub.get("proto") or attrs.get("protocol")
+                return {
+                    "src_ip": src_ip,
+                    "src_port": attrs.get("src_port") if attrs.get("src_port") is not None else flow_sub.get("src_port"),
+                    "dst_ip": dst_ip,
+                    "dst_port": attrs.get("dst_port") if attrs.get("dst_port") is not None else flow_sub.get("dst_port"),
+                    "proto": str(proto_raw).lower() if proto_raw else None,
+                    "start_us": edge.get("start_us"),
+                    "end_us": edge.get("end_us"),
+                }
+            return None
+
+        def has_strong_fact_bridge(
+            from_id: int, to_id: int, from_edge: dict[str, Any], to_edge: dict[str, Any]
+        ) -> bool:
+            from_links = get_fact_links_cached(from_id)
+            to_flow_set = edge_flow_ids(to_edge)
+            for flk in from_links:
+                ltype = str(flk.get("link_type") or "").upper()
+                if ltype not in _STRONG_FACT_LINK_TYPES:
+                    continue
+                other = int(flk["to_edge_id"]) if int(flk["from_edge_id"]) == from_id else int(flk["from_edge_id"])
+                if other == to_id:
+                    return True
+                # 2 跳 SAME_FLOW 桥接：例如主机 CONNECT_ATTEMPT --SAME_FLOW--> Zeek NETWORK_CONNECT (flow F) <--flow_id-- Zeek TLS_HANDSHAKE (flow F)
+                if ltype == "SAME_FLOW" and to_flow_set:
+                    mid = edges.get(other) or self._repo.get_edge(other)
+                    if mid is not None and mid.get("flow_id") is not None and int(mid["flow_id"]) in to_flow_set:
+                        return True
+            from_flow_set = edge_flow_ids(from_edge)
+            if from_flow_set:
+                for tlk in get_fact_links_cached(to_id):
+                    ltype = str(tlk.get("link_type") or "").upper()
+                    if ltype != "SAME_FLOW":
+                        continue
+                    other = int(tlk["to_edge_id"]) if int(tlk["from_edge_id"]) == to_id else int(tlk["from_edge_id"])
+                    mid = edges.get(other) or self._repo.get_edge(other)
+                    if mid is not None and mid.get("flow_id") is not None and int(mid["flow_id"]) in from_flow_set:
+                        return True
+            return False
+
+        def check_flow_tuple_relation(from_edge: dict[str, Any], to_edge: dict[str, Any]) -> str:
+            fa = edge_flow_info(from_edge)
+            fb = edge_flow_info(to_edge)
+            if fa is None or fb is None or not fa.get("src_ip") or not fa.get("dst_ip") or not fb.get("src_ip") or not fb.get("dst_ip"):
+                return "NONE"
+            if fa["src_ip"] != fb["src_ip"] or fa["dst_ip"] != fb["dst_ip"]:
+                return "CONFLICT"
+            for field_name in ("src_port", "dst_port", "proto"):
+                va, vb = fa.get(field_name), fb.get(field_name)
+                if va is not None and vb is not None and va != vb:
+                    return "CONFLICT"
+            # 检查时间相容性（允许 ±5 秒跨源时钟差与流区间重叠）
+            a_start = from_edge.get("start_us")
+            b_start = to_edge.get("start_us")
+            if a_start is not None and b_start is not None:
+                a_lo = min(int(a_start), int(fa["start_us"])) if fa.get("start_us") is not None else int(a_start)
+                a_hi = max(int(from_edge.get("end_us") or a_start), int(fa["end_us"] or a_start))
+                b_lo = min(int(b_start), int(fb["start_us"])) if fb.get("start_us") is not None else int(b_start)
+                b_hi = max(int(to_edge.get("end_us") or b_start), int(fb["end_us"] or b_start))
+                if a_hi + _FLOW_TIME_TOLERANCE_US < b_lo or b_hi + _FLOW_TIME_TOLERANCE_US < a_lo:
+                    return "NONE"
+            return "COMPATIBLE"
+
+        def file_version_compatible(from_edge: dict[str, Any], to_edge: dict[str, Any], file_eids: set[int]) -> bool:
+            f_ts = from_edge.get("start_us")
+            t_ts = to_edge.get("start_us")
+            if f_ts is None or t_ts is None:
+                return True
+            tol = max(
+                DEFAULT_ORDER_TOLERANCE_US,
+                int(from_edge.get("precision_us") or 0),
+                int(to_edge.get("precision_us") or 0),
+            )
+            for fid in file_eids:
+                for ver in get_file_versions_cached(fid):
+                    del_ts = ver.get("deleted_us")
+                    if del_ts is not None and int(f_ts) + tol < int(del_ts) < int(t_ts) - tol:
+                        return False
+            return True
 
         # 证据加载覆盖攻击边与所有因果端点；每边有界，截断部分默认不可导出。
         evidence_by_edge: dict[int, list[dict[str, Any]]] = {}
@@ -570,30 +771,13 @@ class DeterministicAuditor:
                         )
                     )
 
+                link_type_str = str(link["link_type"])
+                link_type_upper = link_type_str.upper()
                 from_processes = edge_process_ids(from_edge)
                 to_processes = edge_process_ids(to_edge)
                 shared_processes = from_processes & to_processes
-                if "PROCESS" in str(link["link_type"]).upper() and not shared_processes:
-                    invalid_links.add(link_id)
-                    add(
-                        AuditFinding(
-                            rule_id="INVALID_ENTITY",
-                            severity="HIGH",
-                            action="REQUERY",
-                            graph_id=graph_id,
-                            edge_ids=[from_id, to_id],
-                            entity_ids=sorted(from_processes | to_processes),
-                            link_ids=[link_id],
-                            facts={
-                                "from_process_ids": sorted(from_processes),
-                                "to_process_ids": sorted(to_processes),
-                                "link_type": link["link_type"],
-                            },
-                            reason="进程身份类因果连接的两个端点不共享任何已解析进程实例",
-                            query={"template": "PROCESS_HISTORY"},
-                            hard_error=True,
-                        )
-                    )
+                shared_sessions = edge_session_ids(from_edge) & edge_session_ids(to_edge)
+                shared_flows = edge_flow_ids(from_edge) & edge_flow_ids(to_edge)
 
                 shared_entity_ids = {
                     int(from_edge[key])
@@ -603,21 +787,92 @@ class DeterministicAuditor:
                     for key in ("subject_id", "object_id")
                 }
                 shared_types = {str(entities[eid]["type"]) for eid in shared_entity_ids if eid in entities}
-                same_session = (
-                    from_edge.get("session_id") is not None
-                    and from_edge.get("session_id") == to_edge.get("session_id")
-                )
-                same_flow = (
-                    from_edge.get("flow_id") is not None
-                    and from_edge.get("flow_id") == to_edge.get("flow_id")
-                )
-                file_semantics = "FILE" in str(link["link_type"]).upper()
+                shared_file_ids = {
+                    eid for eid in shared_entity_ids if entities.get(eid, {}).get("type") == "FILE"
+                }
+
+                is_pure_proc = _is_pure_process_link(link_type_str)
+                fact_bridge = False
+                flow_tuple_status = "NONE"
+                file_ver_ok = True
+
+                if is_pure_proc:
+                    if not shared_processes:
+                        invalid_links.add(link_id)
+                        add(
+                            AuditFinding(
+                                rule_id="INVALID_ENTITY",
+                                severity="HIGH",
+                                action="REQUERY",
+                                graph_id=graph_id,
+                                edge_ids=[from_id, to_id],
+                                entity_ids=sorted(from_processes | to_processes),
+                                link_ids=[link_id],
+                                facts={
+                                    "from_process_ids": sorted(from_processes),
+                                    "to_process_ids": sorted(to_processes),
+                                    "link_type": link_type_str,
+                                },
+                                reason="进程身份类因果连接的两个端点不共享任何已解析进程实例",
+                                query={"template": "PROCESS_HISTORY"},
+                                hard_error=True,
+                            )
+                        )
+                else:
+                    # 跨层因果连接（如 PROCESS_INITIATED_FLOW / NETWORK_TO_PROCESS / SESSION_AUTH / FILE_EXECUTION）：
+                    # 校验事实库 edge_links、相容五元组/会话/文件版本，不再要求 Zeek/非进程侧存在 PROCESS 实体
+                    fact_bridge = has_strong_fact_bridge(from_id, to_id, from_edge, to_edge)
+                    if not shared_flows and not fact_bridge:
+                        flow_tuple_status = check_flow_tuple_relation(from_edge, to_edge)
+                    if shared_file_ids:
+                        file_ver_ok = file_version_compatible(from_edge, to_edge, shared_file_ids)
+                    is_flow_link = any(m in link_type_upper for m in ("FLOW", "NETWORK", "TLS", "HTTP", "DNS"))
+                    if is_flow_link and not shared_flows and not fact_bridge and flow_tuple_status == "CONFLICT":
+                        invalid_links.add(link_id)
+                        add(
+                            AuditFinding(
+                                rule_id="INVALID_ENTITY",
+                                severity="HIGH",
+                                action="REQUERY",
+                                graph_id=graph_id,
+                                edge_ids=[from_id, to_id],
+                                link_ids=[link_id],
+                                facts={
+                                    "link_type": link_type_str,
+                                    "from_flow": edge_flow_info(from_edge),
+                                    "to_flow": edge_flow_info(to_edge),
+                                },
+                                reason="跨层网络/流因果连接的两个端点五元组明确冲突",
+                                query={"template": "FLOW_CONTEXT"},
+                                hard_error=True,
+                            )
+                        )
+                    elif shared_file_ids and not file_ver_ok:
+                        invalid_links.add(link_id)
+                        add(
+                            AuditFinding(
+                                rule_id="INVALID_ENTITY",
+                                severity="HIGH",
+                                action="REQUERY",
+                                graph_id=graph_id,
+                                edge_ids=[from_id, to_id],
+                                entity_ids=sorted(shared_file_ids),
+                                link_ids=[link_id],
+                                facts={"link_type": link_type_str},
+                                reason="文件类因果连接跨越了 DELETE_FILE 版本边界",
+                                query={"template": "FILE_HISTORY"},
+                                hard_error=True,
+                            )
+                        )
+
+                file_semantics = any(m in link_type_upper for m in ("FILE", "MODULE", "EXECUTION"))
                 strong_identity = bool(
                     shared_processes
-                    or shared_types & {"SESSION", "FLOW"}
-                    or ("FILE" in shared_types and file_semantics)
-                    or same_session
-                    or same_flow
+                    or shared_sessions
+                    or shared_flows
+                    or fact_bridge
+                    or flow_tuple_status == "COMPATIBLE"
+                    or (shared_file_ids and file_ver_ok and file_semantics)
                 )
                 weak_entities = {
                     eid

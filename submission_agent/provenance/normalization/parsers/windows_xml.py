@@ -326,6 +326,11 @@ def _build_sysmon_candidates(
         attrs = {
             **base_attrs,
             "command_line": cmd,
+            "parent_command_line": clean_str(_get_ci(ed, "ParentCommandLine")),
+            "original_file_name": clean_str(_get_ci(ed, "OriginalFileName")),
+            "product": clean_str(_get_ci(ed, "Product")),
+            "description": clean_str(_get_ci(ed, "Description")),
+            "company": clean_str(_get_ci(ed, "Company")),
             "hashes": clean_str(_get_ci(ed, "Hashes")),
             "integrity_level": clean_str(_get_ci(ed, "IntegrityLevel")),
             "current_directory": clean_str(_get_ci(ed, "CurrentDirectory")),
@@ -434,6 +439,10 @@ def _build_sysmon_candidates(
             "signed": clean_str(_get_ci(ed, "Signed")),
             "signature": clean_str(_get_ci(ed, "Signature")),
             "signature_status": clean_str(_get_ci(ed, "SignatureStatus")),
+            "original_file_name": clean_str(_get_ci(ed, "OriginalFileName")),
+            "product": clean_str(_get_ci(ed, "Product")),
+            "description": clean_str(_get_ci(ed, "Description")),
+            "company": clean_str(_get_ci(ed, "Company")),
         }
         return [
             ObservationCandidate(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -128,9 +127,15 @@ class CrossSourceMatcher:
         if self.relation in {"LOAD_MODULE", "CREATE_FILE", "MODIFY_REGISTRY"}:
             return [f"{obs.host_id}:s:{obs.subject_id}:o:{obs.object_id}"]
         if self.relation == "LOGIN":
-            return [f"{obs.host_id}:sess:{obs.object_id}"]
+            keys = [f"{obs.host_id}:sess:{obs.object_id}"]
+            if obs.subject_status == "RESOLVED":
+                keys.append(f"{obs.host_id}:login_user:{obs.subject_id}")
+            return keys
         if self.relation == "LOGOUT":
-            return [f"{obs.host_id}:sess:{obs.subject_id}"]
+            keys = [f"{obs.host_id}:sess:{obs.subject_id}"]
+            if obs.user_id is not None:
+                keys.append(f"{obs.host_id}:logout_user:{obs.user_id}")
+            return keys
         if self.relation == "CONNECT":
             src_ip = obs.attributes.get("src_ip")
             src_p = obs.attributes.get("src_port")
@@ -203,12 +208,36 @@ class CrossSourceMatcher:
             return _attr_compatible(val_a, val_b)
 
         if rel == "LOGIN":
-            if a.object_id != b.object_id:
+            if not _attr_compatible(a.attributes.get("src_ip"), b.attributes.get("src_ip")):
                 return False
-            return _attr_compatible(a.attributes.get("src_ip"), b.attributes.get("src_ip"))
+            if a.object_id == b.object_id:
+                return True
+            # 跨源补齐（如 SYSLOG login/pam_unix/sshd 与 ECAR LOGIN）：仅在涉及 SYSLOG 且主体 USER 明确一致、
+            # 且不存在冲突 logon_id 时允许按同主机同用户对齐，防止把不同会话强行错并
+            if "SYSLOG" not in (a.source, b.source):
+                return False
+            if not (
+                a.subject_status == "RESOLVED"
+                and b.subject_status == "RESOLVED"
+                and a.subject_id == b.subject_id
+            ):
+                return False
+            lid_a, lid_b = a.attributes.get("logon_id"), b.attributes.get("logon_id")
+            if lid_a and lid_b and lid_a != lid_b:
+                return False
+            return True
 
         if rel == "LOGOUT":
-            return a.subject_id == b.subject_id
+            if a.subject_id == b.subject_id:
+                return True
+            if "SYSLOG" not in (a.source, b.source):
+                return False
+            if a.user_id is None or b.user_id is None or a.user_id != b.user_id:
+                return False
+            lid_a, lid_b = a.attributes.get("logon_id"), b.attributes.get("logon_id")
+            if lid_a and lid_b and lid_a != lid_b:
+                return False
+            return True
 
         if rel == "CONNECT":
             if a.subject_status == "RESOLVED" and b.subject_status == "RESOLVED" and a.subject_id != b.subject_id:

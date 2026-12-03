@@ -87,11 +87,12 @@ def _build_blind_multi_branch_db(db_path: Path) -> dict[str, int]:
             "VALUES (?, ?, 'DIRECT', 'EXACT', '{}');",
             (eid, pid),
         )
-        conn.execute(
-            "INSERT INTO edge_features(feature_version, edge_id, rule_score, rarity_score, context_score, rank_score, feature_json) "
-            "VALUES ('v1', ?, ?, ?, 0.0, ?, '{}');",
-            (eid, rank, rank, rank),
-        )
+        for fv in ("v1", "v2", "v3"):
+            conn.execute(
+                "INSERT INTO edge_features(feature_version, edge_id, rule_score, rarity_score, context_score, rank_score, feature_json) "
+                "VALUES (?, ?, ?, ?, 0.0, ?, '{}');",
+                (fv, eid, rank, rank, rank),
+            )
 
     conn.commit()
     create_secondary_indexes(conn)

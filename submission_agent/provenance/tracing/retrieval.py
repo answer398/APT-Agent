@@ -15,6 +15,7 @@ import math
 from typing import Any
 
 from submission_agent.provenance.config import TraceConfig
+from submission_agent.provenance.normalization.fields import enrich_compact_command_attrs
 from submission_agent.provenance.storage.repository import MAX_LIMIT, ProvenanceRepository
 from submission_agent.provenance.tracing.models import (
     CausalCandidate,
@@ -113,6 +114,7 @@ def _compact_attrs(attrs: dict[str, Any] | None) -> dict[str, Any]:
             out[k] = v[:240] + "...[truncated]"
         else:
             out[k] = v
+    enrich_compact_command_attrs(attrs, out, max_len=240)
     return out
 
 

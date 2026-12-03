@@ -377,6 +377,8 @@ def test_graph_merge_only_on_shared_attack_edge(tmp_path: Path) -> None:
         assert store.resolve_canonical_graph_id(proposals[0].source_graph_id) == canon
 
         summary = mgr.get_graph_summary(canon)
-        assert set(summary["attack_edge_ids"]) >= {11, 12, 14}
+        # C3-0: 初始 Seed 边 11/14 未建立因果链前保持 DEFER，共享已确认 ATTACK 边 12 触发合并且所有成员归并入目标图
+        assert set(summary["attack_edge_ids"]) >= {12}
+        assert set(summary["defer_edge_ids"]) >= {11, 14}
         assert "Q_from_g1" in summary["open_questions"]
         assert "Q_from_g2" in summary["open_questions"]

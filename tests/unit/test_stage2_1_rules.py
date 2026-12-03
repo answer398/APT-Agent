@@ -155,7 +155,7 @@ class _MiniFactDB:
 
 def test_load_default_ruleset_covers_all_families() -> None:
     ruleset = load_ruleset()
-    assert ruleset.ruleset_version == "v1"
+    assert ruleset.ruleset_version == "v2"
     families = {r.family for r in ruleset.rules if r.enabled}
     assert families == {
         "EXECUTION",
@@ -166,7 +166,11 @@ def test_load_default_ruleset_covers_all_families() -> None:
         "WEB_MAIL",
         "PATTERN",
     }
-    assert len(ruleset.rules) >= 20
+    assert len(ruleset.rules) >= 25
+    # 确认旧版 rules_v1.yaml 仍保留可供消融对比
+    v1_path = Path(__file__).resolve().parents[2] / "submission_agent" / "provenance" / "configs" / "rules_v1.yaml"
+    v1_ruleset = load_ruleset(v1_path)
+    assert v1_ruleset.ruleset_version == "v1"
 
 
 def test_condition_validation_and_missing_required_fields() -> None:
@@ -262,12 +266,13 @@ def test_declarative_rules_positive_negative_and_not_applicable(tmp_path: Path) 
         "MODIFY_REGISTRY", p_msi, reg_run, host_id=h1, start_us=1_006_000_000, attrs={"details": "ok"}
     )
 
-    # 4. NETWORK 正例（公网非标端口）与负例（内网 443）
+    # 4. NETWORK 正例（公网非标端口）与负例（常规浏览器内网 443）
+    p_browser = builder.add_process(h1, 104, "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")
     flow_pub = builder.add_entity("FLOW", "flow:pub1", "flow:pub1")
     flow_priv = builder.add_entity("FLOW", "flow:priv1", "flow:priv1")
     e_net_pos, _ = builder.add_edge(
         "CONNECT",
-        p_notepad,
+        p_browser,
         flow_pub,
         host_id=h1,
         start_us=1_007_000_000,
@@ -275,7 +280,7 @@ def test_declarative_rules_positive_negative_and_not_applicable(tmp_path: Path) 
     )
     e_net_neg, _ = builder.add_edge(
         "CONNECT",
-        p_notepad,
+        p_browser,
         flow_priv,
         host_id=h1,
         start_us=1_008_000_000,

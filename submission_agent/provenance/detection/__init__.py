@@ -5,6 +5,11 @@ from submission_agent.provenance.detection.engine import (
     load_ruleset,
     run_rule_detection,
 )
+from submission_agent.provenance.detection.external_kb import (
+    DEFAULT_EXTERNAL_RULES_PATH,
+    ExternalRuleEngine,
+    load_external_rule_engine,
+)
 from submission_agent.provenance.detection.features import (
     FeatureRunReport,
     RelationFeatureSummary,
@@ -29,7 +34,9 @@ from submission_agent.provenance.detection.ranking import (
 )
 
 __all__ = [
+    "DEFAULT_EXTERNAL_RULES_PATH",
     "DEFAULT_RULES_PATH",
+    "ExternalRuleEngine",
     "POOL_ORDER",
     "FeatureRunReport",
     "PoolCoverageStats",
@@ -45,6 +52,7 @@ __all__ = [
     "compute_edge_features",
     "get_seed_candidates",
     "infer_host_role",
+    "load_external_rule_engine",
     "load_ruleset",
     "rank_seed_candidates",
     "run_rule_detection",
