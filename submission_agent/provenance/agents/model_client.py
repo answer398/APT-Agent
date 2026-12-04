@@ -27,7 +27,7 @@ from submission_agent.provenance.models import ModelResponse, ModelUsage
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 ReasoningEffort = Literal["none", "off", "low", "medium", "high", "max"]
-ModelStage = Literal["default", "seed", "trace", "audit", "ta_tagger"]
+ModelStage = Literal["default", "seed", "trace", "audit", "ta_tagger", "investigate", "investigate_complex"]
 ALLOWED_REASONING_EFFORTS = frozenset({"none", "off", "low", "medium", "high", "max"})
 VENDOR_PREFIXED_MODEL_NAME = f"z-ai/{FIXED_MODEL_NAME}"
 ALLOWED_WIRE_MODELS = frozenset(
@@ -671,6 +671,39 @@ class ModelClient:
             _add("glm-5.3-flash", prefer_no_think=False)
             _add("deepseek-v4.1-flash", prefer_no_think=True)
             _add("hy4-flash", prefer_no_think=False)
+        elif stage in ("investigate", "investigate_complex"):
+            # V6 自主调查官：默认使用开启思考（reasoning_effort="low"）的 deepseek-v4.1-flash；
+            # 高复杂度多主机场景（investigate_complex）在预算充裕时优先旗舰 glm-5.3，紧张时平滑回落 deepseek-v4.1-flash -> glm-5.3-flash。
+            if stage == "investigate_complex" and "glm-5.3" in self._available_models:
+                glm_spec = MODEL_CATALOG["glm-5.3"]
+                glm_est = self._budget.estimate_call_cost_cny(
+                    est_prompt,
+                    min(est_output, 2000),
+                    input_cny_per_million=glm_spec.input_cny_per_million,
+                    output_cny_per_million=glm_spec.output_cny_per_million,
+                )
+                if (
+                    sc_rem >= max(0.55, glm_est + 0.25)
+                    and g_rem >= float(self._config.flagship_investigator_min_global_budget_cny)
+                ):
+                    _add("glm-5.3", prefer_no_think=False)
+            ds_spec = MODEL_CATALOG["deepseek-v4.1-flash"]
+            ds_est = self._budget.estimate_call_cost_cny(
+                est_prompt,
+                min(est_output, 1600),
+                input_cny_per_million=ds_spec.input_cny_per_million,
+                output_cny_per_million=ds_spec.output_cny_per_million,
+            )
+            min_sc = float(self._config.fast_stage_min_scenario_budget_cny)
+            if (
+                "deepseek-v4.1-flash" in self._available_models
+                and sc_rem >= max(min_sc, ds_est * 1.5)
+                and g_rem >= 1.5
+            ):
+                _add("deepseek-v4.1-flash", prefer_no_think=False)
+            _add("glm-5.3-flash", prefer_no_think=False)
+            _add("deepseek-v4.1-flash", prefer_no_think=False)
+            _add("hy4-flash", prefer_no_think=False)
         elif stage in ("audit", "ta_tagger"):
             # Audit / TA Tagger 是去误报与定战术的决胜环节，预算充裕时优先旗舰 glm-5.3，
             # 预算不足或上游故障时平滑降级 deepseek-v4.1-flash -> glm-5.3-flash。
@@ -831,7 +864,7 @@ class ModelClient:
                 if is_http_backend and self._config.min_viable_timeout_seconds > 0.0:
                     if effort in ("none", "off"):
                         min_viab = min(10.0, float(self._config.min_viable_timeout_seconds))
-                    elif stage in ("audit", "ta_tagger"):
+                    elif stage in ("audit", "ta_tagger", "investigate", "investigate_complex"):
                         min_viab = max(14.0, float(self._config.min_viable_timeout_seconds))
                     else:
                         min_viab = max(16.0, float(self._config.min_viable_timeout_seconds))

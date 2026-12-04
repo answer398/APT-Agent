@@ -195,6 +195,7 @@ class BudgetConfig(BaseModel):
         default=3450.0, gt=0.0, le=HARD_WALL_CAP_SECONDS
     )
     second_pass_fraction: float = Field(default=0.15, ge=0.0, le=0.5)
+    scenario_cost_elastic_factor: float = Field(default=1.0, ge=1.0, le=3.0)
     parallel_scenarios: int = Field(default=1, ge=1, le=6)
     ingest_concurrency: int = Field(default=1, ge=1, le=4)
     cleanup_build_db: bool = Field(default=False)
@@ -241,7 +242,17 @@ class ModelConfig(BaseModel):
     min_viable_timeout_seconds: float = Field(default=12.0, ge=0.0, le=60.0)
     flagship_audit_min_scenario_budget_cny: float = Field(default=0.25, ge=0.0, le=20.0)
     flagship_min_global_budget_cny: float = Field(default=2.0, ge=0.0, le=20.0)
+    flagship_investigator_min_global_budget_cny: float = Field(default=6.0, ge=0.0, le=20.0)
     fast_stage_min_scenario_budget_cny: float = Field(default=0.18, ge=0.0, le=20.0)
+
+
+class WorkflowConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["investigative", "legacy"] = "investigative"
+    investigator_max_turns: int = Field(default=8, ge=2, le=16)
+    investigator_max_tools_per_turn: int = Field(default=6, ge=1, le=10)
+    auditor_max_verify_rounds: int = Field(default=2, ge=0, le=5)
+    panorama_max_chars: int = Field(default=26000, ge=4000, le=45000)
 
 
 class AppConfig(BaseModel):
@@ -249,6 +260,7 @@ class AppConfig(BaseModel):
     config_version: str = "v1"
     schema_version: str = "v1"
     parser_version: str = "v1"
+    workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     normalization: NormalizationConfig = Field(default_factory=NormalizationConfig)
     detection: DetectionConfig = Field(default_factory=DetectionConfig)
@@ -316,5 +328,11 @@ def load_config(
         except ValueError as exc:
             raise ValueError(f"无效的 PROVENANCE_PARALLEL_SCENARIOS: {raw_parallel!r}") from exc
         cfg.budget.parallel_scenarios = max(1, min(6, par))
+
+    raw_wf_mode = (environ.get("PROVENANCE_WORKFLOW_MODE") or "").strip().lower()
+    if raw_wf_mode:
+        if raw_wf_mode not in ("investigative", "legacy"):
+            raise ValueError(f"无效的 PROVENANCE_WORKFLOW_MODE: {raw_wf_mode!r}")
+        cfg.workflow.mode = raw_wf_mode  # type: ignore[assignment]
 
     return cfg

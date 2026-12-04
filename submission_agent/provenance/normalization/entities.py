@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import ntpath
 import posixpath
@@ -157,6 +158,7 @@ class EntityRegistry:
         self.file_versions: dict[int, list[FileVersion]] = defaultdict(list)
         self.ip_leases: list[IpLease] = []
         self._leases_by_ip: dict[str, list[IpLease]] = defaultdict(list)
+        self._static_ip_host_map: dict[str, int] = {}
 
         self._local_unresolved_seq = 0
 
@@ -1253,6 +1255,95 @@ class EntityRegistry:
         ent = self._create_local_unresolved(etype, host_id=host_id, ts_us=ts_us)
         return ResolutionResult(ent.entity_id, "UNRESOLVED", (), {"method": "unknown_type"})
 
+    def _is_private_host_ip(self, ip_str: str | None) -> bool:
+        if not ip_str or not isinstance(ip_str, str):
+            return False
+        s = ip_str.strip()
+        if not s or s in ("-", "0.0.0.0", "127.0.0.1", "::1", "::"):
+            return False
+        try:
+            addr = ipaddress.ip_address(s)
+        except ValueError:
+            return False
+        return any(
+            addr in net
+            for net in (
+                ipaddress.ip_network("10.0.0.0/8"),
+                ipaddress.ip_network("172.16.0.0/12"),
+                ipaddress.ip_network("192.168.0.0/16"),
+                ipaddress.ip_network("fc00::/7"),
+            )
+        )
+
+    def _collect_static_host_ips(self, observations: list[ObservationCandidate]) -> None:
+        """从主机侧网络事件观测推断无 DHCP 租约的静态服务器内网 IP -> host_id 映射（仅保留唯一归属 IP）。"""
+        ip_hosts: dict[str, set[int]] = defaultdict(set)
+        for obs in observations:
+            if not obs.host_key or obs.source.startswith("ZEEK_"):
+                continue
+            if obs.relation not in {"CONNECT", "CONNECT_ATTEMPT", "FLOW_ALLOWED"}:
+                continue
+            attrs = obs.attributes or {}
+            direction = str(attrs.get("direction") or "").lower()
+            # 出站取 src_ip，入站取 dst_ip，未知方向优先取 src_ip（ECAR CONNECT_ATTEMPT / Sysmon 3 均以本机为 src_ip）
+            cand_ip = attrs.get("dst_ip") if direction in {"in", "inbound", "incoming"} else attrs.get("src_ip")
+            if not self._is_private_host_ip(cand_ip):
+                continue
+            hid = self.resolve_host(obs.host_key, _obs_time(obs))
+            if hid is not None:
+                ip_hosts[str(cand_ip).strip()].add(hid)
+
+        for ip_str, hids in sorted(ip_hosts.items()):
+            if len(hids) != 1:
+                continue
+            hid = next(iter(hids))
+            self._static_ip_host_map[ip_str] = hid
+            if ip_str not in self._leases_by_ip:
+                ent = self.entities.get(hid)
+                lease = IpLease(
+                    ip=ip_str,
+                    host_id=hid,
+                    host_name=ent.display_name if ent else None,
+                    mac=None,
+                    valid_from_us=None,
+                    valid_to_us=None,
+                    physical_ids=[],
+                )
+                self.ip_leases.append(lease)
+                self._leases_by_ip[ip_str].append(lease)
+
+    def resolve_host_by_ip(self, ip_str: str | None, ts_us: int | None = None) -> int | None:
+        """按有效时间窗 DHCP 租约或唯一静态内网 IP 映射解析 host_id。"""
+        if not ip_str or not isinstance(ip_str, str):
+            return None
+        s = ip_str.strip()
+        leases = self._leases_by_ip.get(s)
+        if leases:
+            if ts_us is not None:
+                for ls in leases:
+                    if ls.host_id is None:
+                        continue
+                    ok_from = ls.valid_from_us is None or ts_us >= ls.valid_from_us - 60_000_000
+                    ok_to = ls.valid_to_us is None or ts_us <= ls.valid_to_us + 60_000_000
+                    if ok_from and ok_to:
+                        return ls.host_id
+            unique_hids = {ls.host_id for ls in leases if ls.host_id is not None}
+            if len(unique_hids) == 1:
+                return next(iter(unique_hids))
+        return self._static_ip_host_map.get(s)
+
+    def _infer_zeek_host_id(self, obs: ObservationCandidate, ts_us: int | None) -> int | None:
+        """为无显式 host_key 的网络观测（Zeek）按 src_ip -> dst_ip 回填内网归属主机 host_id。"""
+        attrs = obs.attributes or {}
+        flow_attr = attrs.get("flow") if isinstance(attrs.get("flow"), dict) else {}
+        subj_h = obs.subject_hint or {}
+        src_ip = attrs.get("src_ip") or flow_attr.get("src_ip") or subj_h.get("src_ip") or subj_h.get("ip")
+        dst_ip = attrs.get("dst_ip") or flow_attr.get("dst_ip") or subj_h.get("dst_ip")
+        hid = self.resolve_host_by_ip(src_ip, ts_us)
+        if hid is not None:
+            return hid
+        return self.resolve_host_by_ip(dst_ip, ts_us)
+
     # ------------------------------------------------------------------
     # 全场景三遍入口
     # ------------------------------------------------------------------
@@ -1290,6 +1381,9 @@ class EntityRegistry:
                 self.ip_leases.append(lease)
                 self._leases_by_ip[ip].append(lease)
 
+        # 2b. 补齐静态内网服务器（无 DHCP 租约）的唯一 IP -> host_id 映射
+        self._collect_static_host_ips(observations)
+
         # 3. 进程一、二遍：创建/对齐/退出生命周期
         self._build_process_instances(observations)
 
@@ -1303,6 +1397,8 @@ class EntityRegistry:
         for obs_index, obs in indexed_obs:
             ts = _obs_time(obs)
             host_id = self.resolve_host(obs.host_key, ts)
+            if host_id is None and obs.source.startswith("ZEEK_"):
+                host_id = self._infer_zeek_host_id(obs, ts)
 
             subj_res = self._resolve_hint(
                 obs.subject_hint,

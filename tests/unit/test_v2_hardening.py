@@ -64,7 +64,8 @@ def test_default_yaml_v2_budget_and_parallel_allocation() -> None:
     assert cfg.budget.global_soft_cost_cny == pytest.approx(18.0)
     assert cfg.budget.second_pass_fraction == pytest.approx(0.0)
     assert cfg.budget.parallel_scenarios == 6
-    assert cfg.budget.ingest_concurrency == 2
+    assert cfg.budget.ingest_concurrency == 3
+    assert cfg.budget.scenario_cost_elastic_factor == pytest.approx(1.8)
     assert cfg.budget.cleanup_build_db is True
     assert cfg.seed.max_context_rounds == 1
     assert cfg.seed.max_active_graphs == 10
@@ -88,7 +89,7 @@ def test_default_yaml_v2_budget_and_parallel_allocation() -> None:
     )
     # eff_work = 14 + 2 = 16, eff_slots = 5, waves = 3.2 -> 3450 / 3.2 = 1078, capped by max_scenario_wall_seconds (720)
     assert alloc23.wall_limit_seconds == pytest.approx(720.0)
-    assert alloc23.cost_limit_cny == pytest.approx(18.0 / 18.0, abs=1e-6)
+    assert alloc23.cost_limit_cny == pytest.approx(18.0 / 18.0 * 1.8, abs=1e-6)
 
     # 验证 23 场景 4 路并发时的动态公平封顶（3450 * 4 / 23 * 1.08 = 648.0 < 720）
     alloc23_p4 = bm.allocate_scenario(

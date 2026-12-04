@@ -217,12 +217,16 @@ CREATE INDEX alias_key_idx ON entity_aliases(namespace, alias_key, valid_from_us
 CREATE INDEX obs_native ON observations(source, native_key);
 CREATE INDEX edge_by_subject ON edges(subject_id, start_us, edge_id);
 CREATE INDEX edge_by_object ON edges(object_id, start_us, edge_id);
+CREATE INDEX edge_by_host_time ON edges(host_id, start_us, edge_id);
 CREATE INDEX edge_by_host_relation ON edges(host_id, relation, start_us, edge_id);
+CREATE INDEX edge_by_user_time ON edges(user_id, start_us, edge_id);
 CREATE INDEX edge_by_relation ON edges(relation, start_us, edge_id);
 CREATE INDEX edge_by_session ON edges(session_id, start_us, edge_id);
 CREATE INDEX edge_by_flow ON edges(flow_id, start_us, edge_id);
 CREATE INDEX evidence_reverse ON edge_evidence(physical_id, edge_id);
 CREATE INDEX flow_tuple_time ON flows(src_ip, src_port, dst_ip, dst_port, proto, start_us);
+CREATE INDEX flow_src_ip_time ON flows(src_ip, start_us);
+CREATE INDEX flow_dst_ip_time ON flows(dst_ip, start_us);
 CREATE INDEX flow_uid ON flows(sensor, uid);
 CREATE INDEX links_from ON edge_links(from_edge_id, link_type);
 CREATE INDEX links_to ON edge_links(to_edge_id, link_type);

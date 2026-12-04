@@ -773,6 +773,45 @@ class RunStore:
             )
             return {"changed": True, "previous_role": prev_role, "new_role": new_role}
 
+    def create_verified_attack_graph(
+        self,
+        *,
+        run_id: str,
+        edge_ids: list[int],
+        decision_id: int,
+        confidence: str = "HIGH",
+        reason: str = "verified_by_auditor",
+    ) -> int | None:
+        """为 V6 独立核验后的攻击边集合原子创建已确认攻击图，供 Stage 4 确定性审计与导出器直接消费。"""
+        clean_ids = list(dict.fromkeys(int(e) for e in edge_ids if int(e) > 0))
+        if not clean_ids:
+            return None
+        now = time.time()
+        seed_eid = clean_ids[0]
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO attack_graphs "
+                "(run_id, seed_edge_id, seed_verdict, seed_priority, status, created_at, updated_at) "
+                "VALUES (?, ?, 'SUSPICIOUS', 100.0, 'COMPLETED', ?, ?);",
+                (run_id, seed_eid, now, now),
+            )
+            if cur.lastrowid:
+                gid = int(cur.lastrowid)
+            else:
+                row = self._conn.execute(
+                    "SELECT graph_id FROM attack_graphs WHERE run_id = ? AND seed_edge_id = ?;",
+                    (run_id, seed_eid),
+                ).fetchone()
+                gid = int(row["graph_id"])
+            for eid in clean_ids:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO graph_members "
+                    "(graph_id, edge_id, role, confidence, decision_id, reason) "
+                    "VALUES (?, ?, 'ATTACK', ?, ?, ?);",
+                    (gid, eid, confidence, decision_id, reason),
+                )
+            return gid
+
     def reactivate_graph_for_requery(self, *, run_id: str, graph_id: int) -> bool:
         """审计补充新 REQUERY 任务后，将 QUIESCENT/BUDGET_EXHAUSTED 子图重新激活以便继续追踪。"""
         now = time.time()

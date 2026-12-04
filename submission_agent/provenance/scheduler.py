@@ -128,6 +128,7 @@ def default_analyze_scenario(
     """完整端到端单场景流水线：阶段 1 建库 → 阶段 2 规则/特征 → 阶段 2—4 LangGraph 工作流与严格导出。"""
     from submission_agent.provenance.detection.engine import run_rule_detection
     from submission_agent.provenance.detection.features import compute_edge_features
+    from submission_agent.provenance.investigation.runner import run_investigative_workflow
     from submission_agent.provenance.storage.builder import build_scenario_db
     from submission_agent.provenance.workflow.graph import run_scenario_workflow
 
@@ -223,21 +224,35 @@ def default_analyze_scenario(
     )
     t_wf = time.monotonic()
     scenario_run_id = f"{ctx.run_id}_{ctx.name}_p{pass_index}"
-    final_state = run_scenario_workflow(
-        db_path,
-        run_db_path,
-        ckpt_path,
-        model_client=ctx.model_client,
-        run_id=scenario_run_id,
-        config=ctx.config,
-        feature_version=ctx.config.detection.feature_version,
-        remaining_calls=allocation.max_model_calls if allocation.max_model_calls > 0 else None,
-        scenario_deadline=effective_scenario_deadline,
-        scenario_cost_cap=allocation.cost_limit_cny,
-        prediction_output_path=work_pred_path,
-        valid_physical_ids=valid_ids,
-        resume=False,
-    )
+    if ctx.config.workflow.mode == "investigative":
+        final_state = run_investigative_workflow(
+            db_path,
+            run_db_path,
+            model_client=ctx.model_client,
+            run_id=scenario_run_id,
+            config=ctx.config,
+            feature_version=ctx.config.detection.feature_version,
+            scenario_deadline=effective_scenario_deadline,
+            scenario_cost_cap=allocation.cost_limit_cny,
+            prediction_output_path=work_pred_path,
+            valid_physical_ids=valid_ids,
+        )
+    else:
+        final_state = run_scenario_workflow(
+            db_path,
+            run_db_path,
+            ckpt_path,
+            model_client=ctx.model_client,
+            run_id=scenario_run_id,
+            config=ctx.config,
+            feature_version=ctx.config.detection.feature_version,
+            remaining_calls=allocation.max_model_calls if allocation.max_model_calls > 0 else None,
+            scenario_deadline=effective_scenario_deadline,
+            scenario_cost_cap=allocation.cost_limit_cny,
+            prediction_output_path=work_pred_path,
+            valid_physical_ids=valid_ids,
+            resume=False,
+        )
     wf_elapsed = round(time.monotonic() - t_wf, 3)
     wf_stage_secs = (final_state.get("stats") or {}).get("stage_seconds") or {}
     if isinstance(wf_stage_secs, dict) and any(

@@ -205,6 +205,8 @@ class BudgetManager:
             usable_wall = rem_wall
 
         per_cost = usable_cost / cost_count
+        if pass_index == 1 and cost_count > 1 and self._budget.scenario_cost_elastic_factor > 1.0:
+            per_cost = min(usable_cost, per_cost * float(self._budget.scenario_cost_elastic_factor))
         per_wall = min(usable_wall, usable_wall / waves_remaining)
         if req_slots > 1 and self._budget.max_scenario_wall_seconds > 0.0:
             wall_cap = self._budget.max_scenario_wall_seconds

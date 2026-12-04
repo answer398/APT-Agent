@@ -570,7 +570,14 @@ def _build_cross_source_links(
     # 4. 文件历史索引（按 file_entity_id）
     file_ops_by_entity: dict[int, list[AtomicEdge]] = defaultdict(list)
 
+    # 5. 跨主机认证（NETWORK_TO_AUTH）与 Web/Zeek HTTP 对齐索引
     host_net_edges: list[AtomicEdge] = []
+    auth_edges_with_src_ip: list[AtomicEdge] = []
+    zeek_conn_by_src_dst_host: dict[tuple[str, int], list[AtomicEdge]] = defaultdict(list)
+    zeek_http_by_client_uri: dict[tuple[str, str], list[AtomicEdge]] = defaultdict(list)
+    web_access_edges: list[AtomicEdge] = []
+
+    _AUTH_LATERAL_PORTS = frozenset({22, 88, 135, 139, 389, 445, 636, 3389, 5985, 5986})
 
     for e in edges:
         src = e.sources[0] if e.sources else ""
@@ -598,6 +605,11 @@ def _build_cross_source_links(
             )
             if tkey[0] and tkey[2]:
                 zeek_conn_by_tuple[tkey].append(e)
+                dst_p = tkey[3]
+                if dst_p in _AUTH_LATERAL_PORTS:
+                    dst_hid = registry.resolve_host_by_ip(tkey[2], e.start_us)
+                    if dst_hid is not None:
+                        zeek_conn_by_src_dst_host[(tkey[0], dst_hid)].append(e)
 
         elif src.startswith("ZEEK_") and e.relation in {
             "TLS_HANDSHAKE",
@@ -618,6 +630,16 @@ def _build_cross_source_links(
                         zeek_child_by_uid[(nf_sensor, cu)].append(e.edge_id)
             elif sensor and uid:
                 zeek_child_by_uid[(sensor, uid)].append(e.edge_id)
+            if e.relation == "HTTP_REQUEST":
+                f_attrs = (
+                    registry.entities[e.flow_id].attrs
+                    if (e.flow_id is not None and e.flow_id in registry.entities)
+                    else {}
+                )
+                c_ip = str(e.attrs.get("src_ip") or f_attrs.get("src_ip") or "").strip()
+                uri = str(e.attrs.get("uri") or "").strip()
+                if c_ip and uri:
+                    zeek_http_by_client_uri[(c_ip, uri)].append(e)
 
         elif src in {"ZEEK_X509", "ZEEK_OCSP", "ZEEK_PE"}:
             fuid = e.attrs.get("id")
@@ -639,6 +661,14 @@ def _build_cross_source_links(
 
         if e.relation in {"CONNECT", "CONNECT_ATTEMPT", "FLOW_ALLOWED"}:
             host_net_edges.append(e)
+
+        if e.relation == "HTTP_REQUEST_OBSERVED" and src == "WEB_ACCESS":
+            web_access_edges.append(e)
+
+        if e.relation in {"LOGIN", "LOGIN_FAILED", "AUTH_FAILURE", "SHARE_ACCESS"} and e.host_id is not None:
+            s_ip = e.attrs.get("src_ip") or e.attrs.get("ip_address")
+            if isinstance(s_ip, str) and s_ip.strip() not in ("", "-", "127.0.0.1", "::1", "0.0.0.0"):
+                auth_edges_with_src_ip.append(e)
 
         if e.relation in {"CREATE_FILE", "WRITE_FILE", "DELETE_FILE", "LOAD_MODULE", "READ_FILE"}:
             file_ops_by_entity[e.object_id].append(e)
@@ -681,6 +711,59 @@ def _build_cross_source_links(
         elif len(matched_zeek) > 1:
             for mz in matched_zeek[:3]:
                 _add_link(he.edge_id, mz.edge_id, "SAME_FLOW", "WEAK", {"matched_by": "5tuple_multi_candidate", "candidates": len(matched_zeek)})
+
+    # 写入 NETWORK_TO_AUTH（跨主机认证/共享访问 <-> Zeek 横向/认证端口流，±10s 内按时间最近配对）
+    if auth_edges_with_src_ip and zeek_conn_by_src_dst_host:
+        for ae in auth_edges_with_src_ip:
+            if ae.start_us is None or ae.host_id is None:
+                continue
+            s_ip = str(ae.attrs.get("src_ip") or ae.attrs.get("ip_address") or "").strip()
+            cands = zeek_conn_by_src_dst_host.get((s_ip, ae.host_id))
+            if not cands:
+                continue
+            best_flow: tuple[int, int] | None = None
+            for zc in cands:
+                if zc.start_us is None:
+                    continue
+                z_end = zc.end_us if zc.end_us is not None else zc.start_us
+                if zc.start_us - 10_000_000 <= ae.start_us <= z_end + 5_000_000:
+                    delta = abs(ae.start_us - zc.start_us)
+                    if best_flow is None or delta < best_flow[0]:
+                        best_flow = (delta, zc.edge_id)
+            if best_flow is not None:
+                _add_link(
+                    best_flow[1],
+                    ae.edge_id,
+                    "NETWORK_TO_AUTH",
+                    "STRONG" if best_flow[0] <= 3_000_000 else "WEAK",
+                    {"src_ip": s_ip, "dst_host_id": ae.host_id, "delta_us": best_flow[0]},
+                )
+
+    # 写入 web_access.log <-> Zeek http.json SAME_FLOW 关联（同 client_ip + 同 URI + ±5s）
+    if web_access_edges and zeek_http_by_client_uri:
+        for we in web_access_edges:
+            if we.start_us is None:
+                continue
+            c_ip = str(we.attrs.get("client_ip") or "").strip()
+            uri = str(we.attrs.get("uri") or "").strip()
+            cands = zeek_http_by_client_uri.get((c_ip, uri))
+            if not cands:
+                continue
+            best_http: tuple[int, int] | None = None
+            for zh in cands:
+                if zh.start_us is None:
+                    continue
+                delta = abs(we.start_us - zh.start_us)
+                if delta <= 5_000_000 and (best_http is None or delta < best_http[0]):
+                    best_http = (delta, zh.edge_id)
+            if best_http is not None:
+                _add_link(
+                    best_http[1],
+                    we.edge_id,
+                    "SAME_FLOW",
+                    "STRONG",
+                    {"matched_by": "web_http_client_uri_time", "delta_us": best_http[0]},
+                )
 
     # 写入 DNS_TO_FLOW（要求客户端 IP 一致、应答 IP 匹配且在 TTL 有效窗口内）
     if dns_resolves_by_client_ip:

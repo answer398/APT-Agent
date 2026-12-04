@@ -2,6 +2,13 @@ config_version: v1
 schema_version: v1
 parser_version: v1
 
+workflow:
+  mode: investigative
+  investigator_max_turns: 8
+  investigator_max_tools_per_turn: 6
+  auditor_max_verify_rounds: 2
+  panorama_max_chars: 26000
+
 storage:
   batch_size: 5000
   busy_timeout_ms: 5000
@@ -71,8 +78,9 @@ budget:
   global_hard_wall_seconds: 3600
   global_soft_wall_seconds: 3450
   second_pass_fraction: 0.0
+  scenario_cost_elastic_factor: 1.8
   parallel_scenarios: 6
-  ingest_concurrency: 2
+  ingest_concurrency: 3
   cleanup_build_db: true
   max_scenario_wall_seconds: 720.0
   max_model_calls_per_scenario: 40
@@ -99,4 +107,5 @@ model:
   min_viable_timeout_seconds: 12.0
   flagship_audit_min_scenario_budget_cny: 0.25
   flagship_min_global_budget_cny: 2.0
+  flagship_investigator_min_global_budget_cny: 6.0
   fast_stage_min_scenario_budget_cny: 0.18

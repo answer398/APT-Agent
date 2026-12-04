@@ -1811,7 +1811,14 @@ class CausalRetriever:
                     continue
                 peer_edges = self._repo.find_by_host_relation(
                     peer_host_id,
-                    ["CONNECT", "EXPLICIT_CREDENTIAL_USE", "KERBEROS_TGT", "SERVICE_TICKET"],
+                    [
+                        "CONNECT",
+                        "CONNECT_ATTEMPT",
+                        "NETWORK_CONNECT",
+                        "EXPLICIT_CREDENTIAL_USE",
+                        "KERBEROS_TGT",
+                        "SERVICE_TICKET",
+                    ],
                     time_range=win,
                     limit=20,
                 )["items"]
@@ -1823,10 +1830,57 @@ class CausalRetriever:
                             "causal_role": "CROSS_HOST_SOURCE_CANDIDATE",
                             "fact_or_inferred": "INFERRED_LINK",
                             "identity_strength": "MEDIUM",
-                            "relation_reason": f"通过有效 DHCP 租约 ({src_ip} -> host_id={peer_host_id}) 定位的远端主机关联活动 ({ped['relation']})",
+                            "relation_reason": f"通过有效 IP 租约 ({src_ip} -> host_id={peer_host_id}) 定位的远端主机关联活动 ({ped['relation']})",
                             "is_strong_anchor": False,
                         }
                     )
+
+        # 2b) 正向跨主机横向扩展：通过目标 IP (dst_ip / target_server_name) 定位远端目标主机的落点认证/共享/服务/执行
+        if direction in ("forward", "both"):
+            flow_attr = attrs.get("flow") if isinstance(attrs.get("flow"), dict) else {}
+            dst_ip = attrs.get("dst_ip") or flow_attr.get("dst_ip")
+            target_host_ids: set[int] = set()
+            if dst_ip and isinstance(dst_ip, str) and dst_ip not in ("-", "::1", "127.0.0.1"):
+                for ls in self._repo.get_ip_leases(ip=dst_ip, at_us=a_ts, limit=5):
+                    ph = ls.get("host_id")
+                    if ph is not None and ph != anchor_edge.get("host_id"):
+                        target_host_ids.add(int(ph))
+            if target_host_ids:
+                fwd_win = time_range
+                if fwd_win is None and a_ts is not None:
+                    fwd_win = (int(a_ts) - 5_000_000, int(a_ts) + 60_000_000)
+                for tgt_hid in sorted(target_host_ids)[:3]:
+                    tgt_edges = self._repo.find_by_host_relation(
+                        tgt_hid,
+                        [
+                            "LOGIN",
+                            "SHARE_ACCESS",
+                            "CREATE_SERVICE",
+                            "SCHEDULED_TASK",
+                            "PIPE_EVENT",
+                            "SPAWN",
+                            "EXEC_COMMAND_OBSERVED",
+                        ],
+                        time_range=fwd_win,
+                        limit=20,
+                    )["items"]
+                    for ted in tgt_edges:
+                        # 对目标主机 LOGIN/SHARE_ACCESS 优先匹配来源 IP
+                        t_attrs = ted.get("attrs") or {}
+                        t_src = t_attrs.get("src_ip") or t_attrs.get("ip_address")
+                        anchor_src = attrs.get("src_ip") or flow_attr.get("src_ip")
+                        ip_exact = bool(anchor_src and t_src and str(anchor_src) == str(t_src))
+                        specs.append(
+                            {
+                                "edge_id": ted["edge_id"],
+                                "direction": "forward",
+                                "causal_role": "CROSS_HOST_TARGET_LANDING",
+                                "fact_or_inferred": "INFERRED_LINK",
+                                "identity_strength": "STRONG" if ip_exact else "MEDIUM",
+                                "relation_reason": f"跨主机目标端 ({dst_ip} -> host_id={tgt_hid}) 紧邻落点 ({ted['relation']})",
+                                "is_strong_anchor": ip_exact,
+                            }
+                        )
 
         # 3) 若锚点是 LOGIN_FAILED / AUTH_FAILURE，在同主机窄窗内查后续 LOGIN（爆破后成功）
         if anchor_edge["relation"] in ("LOGIN_FAILED", "AUTH_FAILURE") and anchor_edge.get("host_id") is not None:
