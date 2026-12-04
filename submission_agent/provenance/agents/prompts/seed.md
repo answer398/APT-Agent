@@ -37,7 +37,7 @@ verdict 取值说明：
 - `get_flow_context`: `{"flow_id": <int>, "limit": 10}`
 - `expand_group`: `{"group_id": <int>, "limit": 5}`
 
-请严格输出单个合法 JSON 对象（不要输出 Markdown 代码块或任何额外解释文字），格式如下：
+请严格输出单个合法 JSON 对象（不要输出 Markdown 代码块或任何额外解释文字；`reason` 与 `hypothesis` 请保持简短 ≤20 字，避免冗长推演），格式如下：
 {
   "decisions": [
     {

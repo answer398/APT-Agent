@@ -83,6 +83,31 @@ _SESSION_BOUNDARY_PROCS = frozenset(
         "systemd",
     }
 )
+# 共享操作系统服务宿主进程（多服务/任务计划/WinRM/BITS 共用 PID，严禁从单条网络/放行边无边界横向展开无关子进程或无关流）
+_SHARED_OS_SERVICE_HUBS = frozenset(
+    {
+        "svchost.exe",
+        "services.exe",
+        "lsass.exe",
+        "csrss.exe",
+        "smss.exe",
+        "wininit.exe",
+        "system",
+        "systemd",
+        "init",
+    }
+)
+_NETWORK_ONLY_ANCHOR_RELATIONS = frozenset(
+    {
+        "CONNECT_ATTEMPT",
+        "NETWORK_CONNECT",
+        "FIREWALL_ALLOW",
+        "HTTP_REQUEST_OBSERVED",
+        "TRANSFER_FILE",
+        "DNS_QUERY",
+        "TLS_HANDSHAKE",
+    }
+)
 _SHELL_OR_SCRIPT_WRITERS = frozenset(
     {
         "cmd.exe",
@@ -605,6 +630,25 @@ class CausalRetriever:
         specs: list[dict[str, Any]] = []
         warnings: list[str] = []
 
+        proc_base_name = (
+            (proc_ent.get("display_name") or proc_ent.get("canonical_key") or "")
+            .replace("\\", "/")
+            .rsplit("/", 1)[-1]
+            .lower()
+        )
+        is_shared_service_hub = proc_base_name in _SHARED_OS_SERVICE_HUBS
+        anchor_rel = str(anchor_edge.get("relation") or "") if anchor_edge else ""
+        is_net_anchor_on_hub = is_shared_service_hub and anchor_rel in _NETWORK_ONLY_ANCHOR_RELATIONS
+        if is_net_anchor_on_hub:
+            warnings.append(
+                f"锚点为共享系统服务宿主进程 ({proc_base_name}) 的网络/放行边({anchor_rel})："
+                "已隔离无关子进程树与无关连接流，仅保留同流、进程注入/劫持与紧邻文件落地证据"
+            )
+        elif is_shared_service_hub:
+            warnings.append(
+                f"共享系统服务宿主进程 ({proc_base_name}) 展开：已对子进程与活动施加紧邻时间窗与 hub 降权"
+            )
+
         def _append_session_boundary_logins(spawn_ed: dict[str, Any], target_proc_ent: dict[str, Any] | None) -> None:
             """通用 Linux/类 Unix 会话边界桥接：login/sshd/su/systemd --user 创建进程常无 session_id，
             在同主机极窄时间窗 [-30s, +5s] 内回溯紧邻 LOGIN 事件（命令行含用户名时优先精确匹配）。"""
@@ -734,14 +778,30 @@ class CausalRetriever:
                 cur_proc = self._repo.get_process_instance(parent_id)
 
         # 3) 向下追溯子进程树（BFS，受 max_depth 与每层条数限制）
-        if direction in ("forward", "both"):
+        #    共享系统服务宿主（svchost/services/systemd 等）若锚点仅是网络/放行边（如 HTTP 下载或 WFP 5156），
+        #    禁止横向展开其名下无关子进程树，彻底阻断“普通下载 -> svchost -> 无关运维 cmd/PowerShell”误报雪崩。
+        spawn_time_range = time_range
+        if (
+            is_shared_service_hub
+            and spawn_time_range is None
+            and anchor_edge is not None
+            and anchor_edge.get("start_us") is not None
+        ):
+            a_ts_s = int(anchor_edge["start_us"])
+            spawn_time_range = (a_ts_s - 120_000_000, a_ts_s + 120_000_000)
+
+        if direction in ("forward", "both") and not is_net_anchor_on_hub:
             frontier = [pid_ent]
             visited_desc: set[int] = {pid_ent}
-            for hop in range(1, max_depth + 1):
+            eff_child_depth = 1 if is_shared_service_hub else max_depth
+            for hop in range(1, eff_child_depth + 1):
                 next_frontier: list[int] = []
                 for parent_eid in frontier:
                     child_spawns = self._repo.find_by_subject(
-                        parent_eid, relations=["SPAWN"], time_range=time_range, limit=20
+                        parent_eid,
+                        relations=["SPAWN"],
+                        time_range=spawn_time_range,
+                        limit=12 if is_shared_service_hub else 20,
                     )
                     for ed in child_spawns["items"]:
                         child_eid = ed["object_id"]
@@ -751,9 +811,10 @@ class CausalRetriever:
                                 "direction": "forward",
                                 "causal_role": "CHILD_SPAWN" if hop == 1 else f"DESCENDANT_SPAWN_H{hop}",
                                 "fact_or_inferred": "OBSERVED_FACT",
-                                "identity_strength": "STRONG" if hop == 1 else "MEDIUM",
+                                "identity_strength": "MEDIUM" if is_shared_service_hub else ("STRONG" if hop == 1 else "MEDIUM"),
                                 "relation_reason": f"向下第 {hop} 跳子进程派生 (parent={parent_eid} -> child={child_eid})",
-                                "is_strong_anchor": hop == 1,
+                                "is_strong_anchor": (hop == 1 and not is_shared_service_hub),
+                                "bridge_entity_id": parent_eid if is_shared_service_hub else None,
                             }
                         )
                         if child_eid not in visited_desc:
@@ -764,28 +825,45 @@ class CausalRetriever:
                     break
 
         # 4) 该进程实例自身的全部关键行为（同实例沿生命周期，受 time_range 可选约束）
-        #    注意：仅查 entity_id=pid_ent，天然隔离 PID 复用的其他进程实例
+        #    注意：仅查 entity_id=pid_ent，天然隔离 PID 复用的其他进程实例；
+        #    对共享系统服务宿主施加紧邻时间窗，且在纯网络锚点场景下仅保留同流、文件写入与模块加载，防跨流污染。
         act_range = time_range
         if act_range is None and anchor_edge is not None and anchor_edge.get("start_us") is not None:
             a_ts = int(anchor_edge["start_us"])
-            if direction == "backward":
+            if is_net_anchor_on_hub:
+                act_range = (a_ts - 15_000_000, a_ts + 120_000_000)
+            elif is_shared_service_hub:
+                act_range = (a_ts - 120_000_000, a_ts + 120_000_000)
+            elif direction == "backward":
                 act_range = (None, a_ts + DEFAULT_ORDER_TOLERANCE_US)
             elif direction == "forward":
                 act_range = (a_ts - DEFAULT_ORDER_TOLERANCE_US, None)
 
+        anchor_flow_id = anchor_edge.get("flow_id") if anchor_edge else None
         proc_acts = self._repo.find_by_subject(pid_ent, time_range=act_range, limit=MAX_LIMIT)
         for ed in proc_acts["items"]:
             if ed["relation"] in ("SPAWN", "TERMINATE"):
                 continue
+            if is_net_anchor_on_hub:
+                same_flow = anchor_flow_id is not None and ed.get("flow_id") == anchor_flow_id
+                is_payload_drop_or_load = ed["relation"] in (
+                    "CREATE_FILE",
+                    "WRITE_FILE",
+                    "LOAD_MODULE",
+                    "REMOTE_THREAD_CREATE",
+                )
+                if not (same_flow or is_payload_drop_or_load):
+                    continue
             specs.append(
                 {
                     "edge_id": ed["edge_id"],
                     "direction": direction if direction != "both" else "forward",
                     "causal_role": "PROCESS_ACTIVITY",
                     "fact_or_inferred": "OBSERVED_FACT",
-                    "identity_strength": "STRONG",
+                    "identity_strength": "MEDIUM" if is_shared_service_hub else "STRONG",
                     "relation_reason": f"同一进程实例 (entity_id={pid_ent}) 发起的行为 ({ed['relation']})",
                     "is_strong_anchor": False,
+                    "bridge_entity_id": pid_ent if is_shared_service_hub else None,
                 }
             )
         # 被其他进程访问（OPEN_PROCESS / REMOTE_THREAD_CREATE 指向本进程）

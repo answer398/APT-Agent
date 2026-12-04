@@ -480,6 +480,32 @@ rules:
               - field: attrs.details
                 op: iregex
                 value: '^\s*(?:dword\s*\(\s*0x0*1\s*\)|0x0*1|1)\s*$'
+        # 排除 lsass.exe 维护 Windows 内置 NTDS ServiceDll（精准限定 ntdsa.dll）及自身内部状态键（不放行 SSP/WDigest/RunAsPPL）
+        - not:
+            all:
+              - field: subject.basename
+                op: iin
+                value: [lsass.exe]
+              - any:
+                  - all:
+                      - field: object.display_name
+                        op: iendswith
+                        value: '\services\ntds\parameters\servicedll'
+                      - field: attrs.details
+                        op: iregex
+                        value: '^\s*(?:%{1,2}systemroot%{1,2}|c:\\windows)\\system32\\ntdsa\.dll\s*$'
+                  - field: object.display_name
+                    op: icontains_any
+                    value:
+                      - '\control\lsa\centralizedaccesspolicies\'
+                      - '\control\lsa\lsapid'
+                      - '\control\lsa\skew1'
+                      - '\control\lsa\jd'
+                      - '\control\lsa\gbg'
+                      - '\control\lsa\data'
+                      - '\control\lsa\audit\'
+                      - '\control\lsa\fipsalgorithmpolicy'
+                      - '\control\lsa\kerberos\parameters'
 
   # ==================== 3. 进程访问 (PROCESS_ACCESS) ====================
   - id: proc_open_sensitive_process
@@ -743,9 +769,13 @@ rules:
             - field: edge.relation
               op: eq
               value: SERVICE_TICKET
-            - field: attrs.ticket_encryption_type
-              op: ieq
-              value: '0x17'
+            - any:
+                - field: attrs.ticket_encryption_type
+                  op: ieq
+                  value: '0x17'
+                - field: attrs.cipher
+                  op: icontains_any
+                  value: [rc4, des]
             - not:
                 field: object.display_name
                 op: iendswith
@@ -794,11 +824,18 @@ rules:
           value: '(?:sqlmap|nikto|nmap|masscan|gobuster|ffuf|dirbuster|hydra|metasploit|nuclei|nessus|zgrab|acunetix|burp|cobalt|meterpreter|\$\{jndi:)'
         - all:
             - field: attrs.method
-              op: ieq
-              value: POST
-            - field: attrs.uri
-              op: iregex
-              value: '\.(?:php|jsp|jspx|asp|aspx|cgi|sh)(?:\?|$)'
+              op: iin
+              value: [POST, PUT]
+            - any:
+                - field: attrs.uri
+                  op: iregex
+                  value: '\.(?:php|jsp|jspx|asp|aspx|cgi|sh|zip|gz|tgz|tar|7z|rar|sql|pst|dmp)(?:\?|$)'
+                - field: attrs.request_body_len
+                  op: gte
+                  value: 1000000
+                - field: attrs.bytes
+                  op: gte
+                  value: 5000000
 
   - id: file_transfer_executable_or_pe
     version: 2
@@ -893,3 +930,144 @@ rules:
     parameters: {}
     severity: 84
     rationale: 缺失 SNI 或裸 IP SNI 的 TLS 握手关联到裸 IP CN 或自签名异常证书，高度疑似隐蔽 C2 加密通道
+
+  # ==================== 8. B 榜多源后渗透/持久化/IDS/无文件扩展规则 ====================
+  - id: ids_or_siem_high_alert
+    version: 2
+    family: NETWORK
+    relation: [ALERT_EVENT, NETWORK_CONNECT, HTTP_REQUEST_OBSERVED, DNS_QUERY, TLS_HANDSHAKE, SYSTEM_EVENT, OBSERVED_EVENT, EXEC_COMMAND_OBSERVED, SPAWN]
+    required_fields: [edge.relation]
+    context_fields: [attrs.signature, attrs.rule_level, attrs.rule_description, attrs.note]
+    severity: 86
+    rationale: Suricata/Wazuh/Zeek Notice/CEF/Defender 等安全设备直接产出高危入侵告警
+    condition:
+      any:
+        - field: edge.relation
+          op: eq
+          value: ALERT_EVENT
+        - field: attrs.rule_level
+          op: gte
+          value: 7
+        - all:
+            - field: attrs.signature
+              op: exists
+              value: true
+            - field: attrs.signature
+              op: iregex
+              value: '(?:trojan|malware|exploit|c2|beacon|cobalt|meterpreter|shell|inject|ransom|backdoor|mimikatz|kerberoast|psexec|brute|scan|sqli|xss|rce|jndi|attack|suspicious|et\s+)'
+
+  - id: persist_service_or_schtask_created
+    version: 2
+    family: FILE_CONFIG
+    relation: [CREATE_SERVICE, MODIFY_SERVICE, SCHEDULED_TASK, WMI_EVENT]
+    required_fields: [edge.relation]
+    context_fields: [attrs.service_name, attrs.task_name, attrs.command_line, attrs.consumer, attrs.destination]
+    severity: 82
+    rationale: 观测到新建/篡改系统服务（4697/7045）、计划任务（4698/4702）或 WMI 持久化订阅（Sysmon 19-21）
+    condition:
+      field: edge.relation
+      op: in
+      value: [CREATE_SERVICE, SCHEDULED_TASK, WMI_EVENT]
+
+  - id: defense_log_cleared_or_impaired
+    version: 2
+    family: FILE_CONFIG
+    relation: [LOG_CLEARED, DEFENSE_IMPAIRMENT]
+    required_fields: [edge.relation]
+    context_fields: [attrs.username, attrs.cleared_channel, attrs.rule_name, attrs.details]
+    severity: 88
+    rationale: 观测到清除安全/系统审计日志（1102/104）、修改审计策略（4719）、篡改防火墙或关闭 Defender 防护
+    condition:
+      field: edge.relation
+      op: in
+      value: [LOG_CLEARED, DEFENSE_IMPAIRMENT]
+
+  - id: exec_powershell_scriptblock_or_impact_cmd
+    version: 2
+    family: EXECUTION
+    relation: [EXEC_COMMAND_OBSERVED, SPAWN]
+    required_fields: [attrs.effective_command_line]
+    context_fields: [attrs.channel, attrs.event_id]
+    severity: 84
+    rationale: PowerShell ScriptBlock（4104）或命令行包含内存反射、AMSI 绕过、下载执行、凭据转储、数据库导出或勒索删影指令
+    condition:
+      field: attrs.effective_command_line
+      op: iregex
+      value: '(?:amsiutils|amsiinitfailed|downloadstring\(|downloadfile\(|downloaddata\(|frombase64string|invoke-webrequest|\biwr\s+http|reflection\.assembly|virtualalloc|invoke-mimikatz|sekurlsa|lsadump|dcsync|comsvcs\.dll.*minidump|ntdsutil.*ifm|export-mailbox|curl\s+[^\n]*\s-(?:T|F)\s|unshadow\b|/etc/shadow[^\n]*(?:\||>|base64|curl|nc\b|scp\b|ftp\b)|(?:cp|scp|tar|base64)\s+[^\n]*/etc/shadow|add-mppreference|set-mppreference.*disable|vssadmin\s+delete\s+shadows|wevtutil\s+cl\b|wbadmin\s+delete|bcdedit\s+/set.*recoveryenabled\s+no|certutil.*-urlcache|bitsadmin.*\/transfer|rclone\s+copy)'
+
+  - id: lateral_named_pipe_suspicious
+    version: 2
+    family: NETWORK
+    relation: [PIPE_EVENT]
+    required_fields: [attrs.pipe_name]
+    context_fields: [attrs.event_type]
+    severity: 80
+    rationale: Sysmon 命名管道（17/18）命中典型 C2/横向移动工具管道特征（Cobalt Strike/PsExec/Impacket/RPC 管理管道）
+    condition:
+      field: attrs.pipe_name
+      op: iregex
+      value: '(?:msagent_|msse-|postex_|status_|mojo\.5688|psexesvc|paexec|remcom|csexec|svcctl|atsvc|samr|lsarpc|netlogon|spoolss|winreg)'
+
+  - id: lateral_admin_share_access
+    version: 2
+    family: NETWORK
+    relation: [SHARE_ACCESS, TRANSFER_FILE]
+    required_fields: [attrs.share_name]
+    context_fields: [attrs.relative_target_name, attrs.src_ip, attrs.username]
+    severity: 80
+    rationale: SMB 共享访问（5140/5145 或 Zeek SMB）涉及高危管理共享（ADMIN$/C$/D$）或远程投放可执行载荷
+    condition:
+      any:
+        - field: attrs.share_name
+          op: iregex
+          value: '(?:admin\$|c\$|d\$)'
+        - field: attrs.relative_target_name
+          op: iendswith_any
+          value: [.exe, .dll, .ps1, .bat, .cmd, .vbs, .zip, .7z, .rar]
+
+  - id: auth_privileged_account_or_group_change
+    version: 2
+    family: AUTH
+    relation: [ACCOUNT_CHANGE]
+    required_fields: [edge.relation]
+    context_fields: [attrs.event_id, attrs.subject_user, attrs.target_user, attrs.group_name]
+    severity: 78
+    rationale: 观测到新建本地/域账户或将账户加入特权组（4720/4728/4732 等）
+    condition:
+      field: attrs.event_id
+      op: in
+      value: [4720, 4722, 4728, 4732]
+
+  - id: lateral_dcerpc_or_ftp_transfer
+    version: 2
+    family: NETWORK
+    relation: [NETWORK_CONNECT, TRANSFER_FILE]
+    required_fields: [edge.relation]
+    context_fields: [attrs.endpoint, attrs.operation, attrs.command, attrs.arg]
+    severity: 76
+    rationale: 观测到高危 DCE-RPC 远程服务/任务/DCSync 调用或 FTP 文件上传外传（STOR/APPE）
+    condition:
+      any:
+        - field: attrs.operation
+          op: iregex
+          value: '(?:createservice|startservice|schrpcregistertask|drsgetncchanges|samrcreateuser|samraddmember)'
+        - field: attrs.command
+          op: iin
+          value: [STOR, APPE, PUT]
+
+  - id: file_timestomping_or_ads
+    version: 2
+    family: FILE_CONFIG
+    relation: [WRITE_FILE, CREATE_FILE]
+    required_fields: [attrs.event_id]
+    context_fields: [attrs.file_path, attrs.timestomp]
+    severity: 76
+    rationale: 观测到 Sysmon 文件时间戳篡改（EventID 2）或 NTFS 备用数据流写入（EventID 15）
+    condition:
+      any:
+        - field: attrs.timestomp
+          op: eq
+          value: true
+        - field: attrs.event_id
+          op: eq
+          value: 15

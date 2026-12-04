@@ -88,7 +88,7 @@ def _make_fake_client(reply_obj: dict[str, Any]) -> ModelClient:
 def test_ta_tagger_agent_validates_and_strips_out_of_scope_ids(tmp_path: Path) -> None:
     """专职 LLM TA 标注器仅输出已确认 ATTACK 边与合法可导出 physical_id，越界 ID 自动剥离。"""
     prompt_text, prompt_ver = load_ta_tagger_prompt()
-    assert prompt_ver == "ta-tagger-v1"
+    assert prompt_ver == "ta-tagger-v3"
     assert "TA0005" in prompt_text and "TA0112" in prompt_text
 
     fact_db = tmp_path / "fact.sqlite"

@@ -297,10 +297,11 @@ class SeedAgent:
                 scenario=self._scenario_id,
                 messages=messages,
                 max_tokens=None,
-                reasoning_effort=self._config.model.reasoning_effort,
+                reasoning_effort=None,
                 schema=SeedBatchOutput,
                 scenario_deadline=scenario_deadline,
                 scenario_cost_cap=scenario_cost_cap,
+                stage="seed",
             )
             batch_result.model_calls += int(resp.usage.api_calls)
             if resp.usage.prompt_tokens is not None:
@@ -618,6 +619,18 @@ class SeedAgent:
                     "CONNECT_ATTEMPT",
                     "REMOTE_THREAD_CREATE",
                     "OPEN_PROCESS",
+                    "ALERT_EVENT",
+                    "CREATE_SERVICE",
+                    "SCHEDULED_TASK",
+                    "WMI_EVENT",
+                    "LOG_CLEARED",
+                    "DEFENSE_IMPAIRMENT",
+                    "PIPE_EVENT",
+                    "SHARE_ACCESS",
+                    "ACCOUNT_CHANGE",
+                    "SERVICE_TICKET",
+                    "HTTP_REQUEST_OBSERVED",
+                    "TRANSFER_FILE",
                 )
                 is_sys_dir_plant = "file_dll_or_exec_in_system_dir_by_shell" in cand.rule_ids
                 is_zero_rule_gem = (
@@ -787,25 +800,44 @@ class SeedAgent:
                 return (fleet_pen, conf_r, -max(cand.rank_score, cand.cluster_score), cand.edge_id)
 
             susp_items.sort(key=_wave_key)
+            has_high_susp = any(dec.confidence == "HIGH" for dec, _cand in susp_items)
+            if has_high_susp:
+                # 已有 HIGH 置信可疑锚点时，仅滤除零规则 + 低聚集 + 低排序的非高置信常规 Kerberos 服务票据（如正常 AES 0x11/0x12 TGS）；
+                # 绝不过滤 LOGIN / EXPLICIT_CREDENTIAL_USE / NETWORK_CONNECT，保障跨主机 SSH/RDP/WinRM 横向移动召回。
+                filtered_susp: list[tuple[SeedDecisionItem, SeedCandidate]] = []
+                for dec, cand in susp_items:
+                    if (
+                        dec.confidence != "HIGH"
+                        and cand.rule_score == 0.0
+                        and cand.cluster_score < 30.0
+                        and cand.rank_score < 45.0
+                        and cand.relation == "SERVICE_TICKET"
+                    ):
+                        continue
+                    filtered_susp.append((dec, cand))
+                susp_items = filtered_susp
             chosen_eids: set[int] = set()
             chosen_hosts: set[int | None] = set()
 
-            # 1) 优先为全波次中的“零规则 + 极高稀有度 + 高聚集”隐蔽入侵锚点预留最多 2 槽
+            base_slots = min(rem_slots, max(0, min(max_active_graphs, 6) - existing_active))
+
+            # 1) 优先为全波次中的“高置信零规则 + 极高稀有度 + 高聚集”隐蔽入侵锚点预留最多 2 槽
             zero_rule_gems = [
                 pair
                 for pair in susp_items
-                if pair[1].rule_score == 0.0
+                if pair[0].confidence == "HIGH"
+                and pair[1].rule_score == 0.0
                 and pair[1].rarity_score >= 90.0
                 and pair[1].cluster_score >= 45.0
                 and pair[1].sig_host_spread <= 2
             ]
-            for dec, cand in zero_rule_gems[: min(2, rem_slots)]:
+            for dec, cand in zero_rule_gems[: min(2, base_slots)]:
                 chosen_eids.add(dec.edge_id)
                 chosen_hosts.add(cand.host_id)
 
-            # 2) 按主机多样性优先轮询补足剩余名额（每台主机先拿 1 条最强定向可疑锚点）
+            # 2) 按主机多样性优先轮询补足常规名额（每台主机先拿 1 条最强定向可疑锚点）
             for dec, cand in susp_items:
-                if len(chosen_eids) >= rem_slots:
+                if len(chosen_eids) >= base_slots:
                     break
                 if dec.edge_id in chosen_eids:
                     continue
@@ -813,11 +845,39 @@ class SeedAgent:
                     chosen_eids.add(dec.edge_id)
                     chosen_hosts.add(cand.host_id)
 
-            # 3) 若仍有剩余常规名额，按全局优先级顺序补齐
+            # 3) 若仍有剩余常规名额，按全局优先级顺序补齐至 base_slots
             for dec, _cand in susp_items:
-                if len(chosen_eids) >= rem_slots:
+                if len(chosen_eids) >= base_slots:
                     break
                 if dec.edge_id not in chosen_eids:
+                    chosen_eids.add(dec.edge_id)
+
+            # 3b) 扩展名额（第 9..max_active_graphs 槽）开放给高置信+低蔓延（HIGH & host_spread<=2），
+            # 以及单主机唯一（host_spread<=1）的高规则或关键横向/持久化事件（LOGIN/ACCOUNT_CHANGE/CREATE_SERVICE/SCHEDULED_TASK/WMI_EVENT/LOG_CLEARED/DEFENSE_IMPAIRMENT），
+            # 既防止嘈杂场景普通 MEDIUM 干扰挤爆耗时，又保障多主机/多日志源杀伤链的跨主机横向与持久化步召回。
+            _bonus_high_signal_rels = frozenset(
+                {
+                    "LOGIN",
+                    "ACCOUNT_CHANGE",
+                    "CREATE_SERVICE",
+                    "SCHEDULED_TASK",
+                    "WMI_EVENT",
+                    "LOG_CLEARED",
+                    "DEFENSE_IMPAIRMENT",
+                }
+            )
+            for dec, cand in susp_items:
+                if len(chosen_eids) >= rem_slots:
+                    break
+                if dec.edge_id in chosen_eids:
+                    continue
+                is_high_low_spread = dec.confidence == "HIGH" and cand.sig_host_spread <= 2
+                is_single_host_key_signal = (
+                    dec.confidence == "MEDIUM"
+                    and cand.sig_host_spread <= 1
+                    and (cand.rule_score >= 70.0 or cand.relation in _bonus_high_signal_rels)
+                )
+                if is_high_low_spread or is_single_host_key_signal:
                     chosen_eids.add(dec.edge_id)
 
             # 4) 仅对超高置信+单主机高分关键锚点保留最多 +1 弹性名额

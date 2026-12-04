@@ -33,9 +33,9 @@ detection:
 
 seed:
   batch_size: 8
-  max_context_rounds: 2
-  max_active_graphs: 6
-  max_concurrency: 4
+  max_context_rounds: 1
+  max_active_graphs: 10
+  max_concurrency: 3
 
 trace:
   initial_depth: 3
@@ -46,16 +46,16 @@ trace:
   max_tasks: 200
   stagnation_rounds: 2
   core_graph_depth_quota: 8
-  max_concurrency: 4
+  max_concurrency: 3
 
 audit:
   max_feedback_rounds: 1
   raw_max_bytes: 4194304
   max_evidence_per_edge: 1000
   max_coverage_candidates: 5000
-  graphs_per_batch: 8
+  graphs_per_batch: 10
   max_batches_per_round: 6
-  max_concurrency: 4
+  max_concurrency: 3
 
 export:
   ta_evidence_limit: 3
@@ -70,15 +70,19 @@ budget:
   global_soft_cost_cny: 18.0
   global_hard_wall_seconds: 3600
   global_soft_wall_seconds: 3450
-  second_pass_fraction: 0.15
+  second_pass_fraction: 0.0
+  parallel_scenarios: 6
+  ingest_concurrency: 2
+  cleanup_build_db: true
+  max_scenario_wall_seconds: 720.0
   max_model_calls_per_scenario: 40
   graph_recursion_limit: 1500
   seed_time_fraction: 0.25
-  trace_time_fraction: 0.50
-  audit_time_fraction: 0.25
-  min_audit_reserve_seconds: 34.0
-  max_audit_reserve_fraction: 0.28
-  min_call_headroom_seconds: 16.0
+  trace_time_fraction: 0.45
+  audit_time_fraction: 0.30
+  min_audit_reserve_seconds: 120.0
+  max_audit_reserve_fraction: 0.42
+  min_call_headroom_seconds: 20.0
   audit_reserved_calls: 4
 
 model:
@@ -87,7 +91,12 @@ model:
   input_cny_per_million: 0.8
   output_cny_per_million: 2.8
   temperature: 0
-  timeout_seconds: 90
-  retries: 2
+  timeout_seconds: 160
+  retries: 1
   backoff_base_seconds: 1.0
   backoff_max_seconds: 12.0
+  enable_tiered_routing: true
+  min_viable_timeout_seconds: 12.0
+  flagship_audit_min_scenario_budget_cny: 0.25
+  flagship_min_global_budget_cny: 2.0
+  fast_stage_min_scenario_budget_cny: 0.18

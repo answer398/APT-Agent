@@ -27,6 +27,8 @@ class Reservation:
     scenario: str
     estimated_cost_cny: float
     created_at: float
+    input_cny_per_million: float | None = None
+    output_cny_per_million: float | None = None
 
 
 @dataclass
@@ -101,26 +103,89 @@ class BudgetManager:
     def remaining_hard_cost_cny(self) -> float:
         return max(0.0, self._budget.global_hard_cost_cny - self.committed_cost_cny())
 
-    def estimate_call_cost_cny(self, estimated_prompt_tokens: int, max_output_tokens: int) -> float:
-        prompt_cost = (max(0, estimated_prompt_tokens) * self._model.input_cny_per_million) / 1_000_000.0
-        output_cost = (max(0, max_output_tokens) * self._model.output_cny_per_million) / 1_000_000.0
+    def estimate_call_cost_cny(
+        self,
+        estimated_prompt_tokens: int,
+        max_output_tokens: int,
+        *,
+        input_cny_per_million: float | None = None,
+        output_cny_per_million: float | None = None,
+    ) -> float:
+        in_rate = self._model.input_cny_per_million if input_cny_per_million is None else float(input_cny_per_million)
+        out_rate = self._model.output_cny_per_million if output_cny_per_million is None else float(output_cny_per_million)
+        prompt_cost = (max(0, estimated_prompt_tokens) * in_rate) / 1_000_000.0
+        output_cost = (max(0, max_output_tokens) * out_rate) / 1_000_000.0
         return prompt_cost + output_cost
 
-    def compute_actual_cost_cny(self, prompt_tokens: int, completion_tokens: int) -> float:
+    def compute_actual_cost_cny(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        *,
+        input_cny_per_million: float | None = None,
+        output_cny_per_million: float | None = None,
+    ) -> float:
         # completion_tokens 已包含网关报告的输出总量，不再额外叠加 reasoning_tokens。
+        in_rate = self._model.input_cny_per_million if input_cny_per_million is None else float(input_cny_per_million)
+        out_rate = self._model.output_cny_per_million if output_cny_per_million is None else float(output_cny_per_million)
         return (
-            max(0, prompt_tokens) * self._model.input_cny_per_million
-            + max(0, completion_tokens) * self._model.output_cny_per_million
+            max(0, prompt_tokens) * in_rate
+            + max(0, completion_tokens) * out_rate
         ) / 1_000_000.0
+
+    def scenario_remaining_cost_cny(
+        self,
+        scenario: str,
+        scenario_cost_cap: float | None,
+    ) -> float:
+        """返回该场景在不突破局部上限与全局软上限前提下的可用剩余费用（元）。"""
+        with self._lock:
+            reserved_active = sum(r.estimated_cost_cny for r in self._active_reservations.values())
+            global_rem = max(
+                0.0,
+                self._budget.global_soft_cost_cny
+                - (self._known_cost_cny + self._unsettled_estimated_cost_cny + reserved_active),
+            )
+            if scenario_cost_cap is None:
+                return global_rem
+            ledger = self._scenarios.get(scenario)
+            spent = (ledger.known_cost_cny + ledger.estimated_cost_cny) if ledger is not None else 0.0
+            sc_active = sum(
+                r.estimated_cost_cny
+                for r in self._active_reservations.values()
+                if r.scenario == scenario
+            )
+            sc_rem = max(0.0, float(scenario_cost_cap) - (spent + sc_active))
+            return min(global_rem, sc_rem)
 
     def allocate_scenario(
         self,
         scenario: str,
         remaining_scenarios: int,
         pass_index: int = 1,
+        *,
+        parallel_slots: int = 1,
+        cost_remaining_scenarios: int | None = None,
+        active_parallel: int = 0,
+        total_scenarios: int | None = None,
     ) -> BudgetAllocation:
-        """按全局剩余软预算和剩余场景数动态分配单场景额度。"""
-        count = max(1, remaining_scenarios)
+        """按全局剩余软预算、剩余场景数、在途并发数与并发槽位动态分配单场景额度。
+
+        - 费用不可并行复用：按未完成场景数（``cost_remaining_scenarios``）平摊；
+        - 墙钟时间按并发波次公平分配：计入已在运行的 ``active_parallel`` 槽位（按 0.5 波折算），
+          并结合 ``total_scenarios`` 动态封顶，防止前中段场景透支尾场景时间导致撞墙。
+        """
+        wall_count = max(1, remaining_scenarios)
+        cost_count = max(
+            1,
+            cost_remaining_scenarios if cost_remaining_scenarios is not None else remaining_scenarios,
+        )
+        in_flight = max(0, int(active_parallel))
+        req_slots = max(1, int(parallel_slots))
+        eff_slots = max(1, min(req_slots, wall_count + in_flight))
+        eff_work = float(wall_count) + 0.5 * float(in_flight)
+        waves_remaining = eff_work / float(eff_slots)
+
         now = self._clock()
         rem_cost = self.remaining_soft_cost_cny()
         rem_wall = self.remaining_soft_wall_seconds()
@@ -139,8 +204,17 @@ class BudgetManager:
             usable_cost = rem_cost
             usable_wall = rem_wall
 
-        per_cost = usable_cost / count
-        per_wall = usable_wall / count
+        per_cost = usable_cost / cost_count
+        per_wall = min(usable_wall, usable_wall / waves_remaining)
+        if req_slots > 1 and self._budget.max_scenario_wall_seconds > 0.0:
+            wall_cap = self._budget.max_scenario_wall_seconds
+            if total_scenarios is not None and total_scenarios > req_slots and pass_index == 1:
+                base_total_wall = self._budget.global_soft_wall_seconds * (
+                    1.0 - self._budget.second_pass_fraction
+                )
+                fair_cap = (base_total_wall * float(req_slots) / float(total_scenarios)) * 1.08
+                wall_cap = min(wall_cap, fair_cap)
+            per_wall = min(per_wall, wall_cap)
         with self._lock:
             ledger = self._scenarios.setdefault(scenario, ScenarioLedger())
             base_calls = self._budget.max_model_calls_per_scenario
@@ -184,6 +258,9 @@ class BudgetManager:
         estimated_cost_cny: float,
         scenario_deadline: float | None = None,
         scenario_cost_cap: float | None = None,
+        *,
+        input_cny_per_million: float | None = None,
+        output_cny_per_million: float | None = None,
     ) -> Reservation:
         """在发起模型调用前原子预留额度；超限时抛出 BudgetExhaustedError。"""
         now = self._clock()
@@ -222,6 +299,8 @@ class BudgetManager:
                 scenario=scenario,
                 estimated_cost_cny=est,
                 created_at=now,
+                input_cny_per_million=input_cny_per_million,
+                output_cny_per_million=output_cny_per_million,
             )
             self._active_reservations[res.reservation_id] = res
             return res
@@ -246,7 +325,12 @@ class BudgetManager:
                 and prompt_tokens >= 0
                 and completion_tokens >= 0
             ):
-                actual_cost = self.compute_actual_cost_cny(prompt_tokens, completion_tokens)
+                actual_cost = self.compute_actual_cost_cny(
+                    prompt_tokens,
+                    completion_tokens,
+                    input_cny_per_million=reservation.input_cny_per_million,
+                    output_cny_per_million=reservation.output_cny_per_million,
+                )
                 self._known_cost_cny += actual_cost
                 ledger.input_tokens += prompt_tokens
                 ledger.output_tokens += completion_tokens

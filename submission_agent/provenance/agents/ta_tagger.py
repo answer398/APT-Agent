@@ -399,9 +399,10 @@ class TaTaggerAgent:
             messages=messages,
             schema=TaTaggerOutput,
             max_tokens=None,
-            reasoning_effort=self._config.model.reasoning_effort,
+            reasoning_effort=None,
             scenario_deadline=scenario_deadline,
             scenario_cost_cap=scenario_cost_cap,
+            stage="ta_tagger",
         )
         record.model_calls = int(resp.usage.api_calls)
         record.prompt_tokens = int(resp.usage.prompt_tokens or 0)

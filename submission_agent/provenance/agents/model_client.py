@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -15,15 +16,42 @@ from openai import OpenAI
 from pydantic import BaseModel, ValidationError
 
 from submission_agent.provenance.budget import BudgetExhaustedError, BudgetManager
-from submission_agent.provenance.config import FIXED_MODEL_NAME, ModelConfig
+from submission_agent.provenance.config import (
+    FIXED_MODEL_NAME,
+    MODEL_CATALOG,
+    ModelConfig,
+    ModelSpec,
+)
 from submission_agent.provenance.metrics import redact_secrets
 from submission_agent.provenance.models import ModelResponse, ModelUsage
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
-ReasoningEffort = Literal["low", "medium", "high", "max"]
-ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high", "max"})
+ReasoningEffort = Literal["none", "off", "low", "medium", "high", "max"]
+ModelStage = Literal["default", "seed", "trace", "audit", "ta_tagger"]
+ALLOWED_REASONING_EFFORTS = frozenset({"none", "off", "low", "medium", "high", "max"})
 VENDOR_PREFIXED_MODEL_NAME = f"z-ai/{FIXED_MODEL_NAME}"
-ALLOWED_WIRE_MODELS = frozenset({FIXED_MODEL_NAME, VENDOR_PREFIXED_MODEL_NAME})
+ALLOWED_WIRE_MODELS = frozenset(
+    {
+        alias
+        for spec in MODEL_CATALOG.values()
+        for alias in spec.wire_aliases
+    }
+    | {
+        alias.lower()
+        for spec in MODEL_CATALOG.values()
+        for alias in spec.wire_aliases
+    }
+)
+_ALIAS_TO_CANONICAL: dict[str, str] = {
+    alias.lower(): spec.canonical_name
+    for spec in MODEL_CATALOG.values()
+    for alias in spec.wire_aliases
+}
+
+
+def canonicalize_wire_model(wire_name: str) -> str | None:
+    """将线协议模型名（含厂商前缀）规范化为比赛官方模型名；非白名单返回 None。"""
+    return _ALIAS_TO_CANONICAL.get(wire_name.strip().lower())
 
 
 def parse_allowed_models(raw_value: str | None) -> list[str]:
@@ -44,24 +72,46 @@ def parse_allowed_models(raw_value: str | None) -> list[str]:
     return []
 
 
-def resolve_wire_model(env: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
-    """解析固定模型的线协议名（严格白名单：glm-5.3-flash 或厂商前缀 z-ai/glm-5.3-flash）。"""
+def resolve_available_models(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """从 OPENAI_MODEL 解析本次运行可用的规范模型名 -> 精确线协议名映射（同模型同时含裸名与前缀名时优先精确裸名）。"""
     environ = os.environ if env is None else env
     allowed = parse_allowed_models(environ.get("OPENAI_MODEL"))
+    resolved: dict[str, str] = {}
+    for raw_name in allowed:
+        clean = raw_name.strip()
+        canon = canonicalize_wire_model(clean)
+        if canon is None:
+            continue
+        if canon not in resolved or (clean.lower() == canon.lower() and resolved[canon].lower() != canon.lower()):
+            resolved[canon] = clean
     override = environ.get("PROVENANCE_WIRE_MODEL", "").strip()
     if override:
-        if override not in ALLOWED_WIRE_MODELS:
-            allowed_str = ", ".join(sorted(ALLOWED_WIRE_MODELS))
-            return None, f"PROVENANCE_WIRE_MODEL 仅允许 [{allowed_str}]，拒绝 {override!r}"
-        if not any(model in ALLOWED_WIRE_MODELS for model in allowed):
-            return None, f"OPENAI_MODEL 未包含固定模型 {FIXED_MODEL_NAME}"
+        canon = canonicalize_wire_model(override)
+        if canon is not None and canon in resolved:
+            resolved[canon] = override
+    return resolved
+
+
+def resolve_wire_model(env: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:
+    """解析默认主线协议模型名（优先 glm-5.3-flash，兼容多模型目录与厂商前缀）。"""
+    environ = os.environ if env is None else env
+    allowed = parse_allowed_models(environ.get("OPENAI_MODEL"))
+    available = resolve_available_models(environ)
+    override = environ.get("PROVENANCE_WIRE_MODEL", "").strip()
+    if override:
+        canon = canonicalize_wire_model(override)
+        if canon is None:
+            return None, f"PROVENANCE_WIRE_MODEL 不在允许白名单内，拒绝 {override!r}"
+        if not any(canonicalize_wire_model(m) == canon for m in allowed):
+            return None, f"OPENAI_MODEL 未包含模型 {canon}"
         return override, None
 
-    if FIXED_MODEL_NAME in allowed:
-        return FIXED_MODEL_NAME, None
-    if VENDOR_PREFIXED_MODEL_NAME in allowed:
-        return VENDOR_PREFIXED_MODEL_NAME, None
-    return None, f"OPENAI_MODEL 未包含固定模型 {FIXED_MODEL_NAME}"
+    if FIXED_MODEL_NAME in available:
+        return available[FIXED_MODEL_NAME], None
+    for fallback_canon in ("deepseek-v4.1-flash", "glm-5.3", "hy4-flash", "hy4", "deepseek-v4-pro"):
+        if fallback_canon in available:
+            return available[fallback_canon], None
+    return None, f"OPENAI_MODEL 未包含任何支持的比赛模型（需要 {FIXED_MODEL_NAME} 等）"
 
 
 def has_required_model(env: Mapping[str, str] | None = None) -> bool:
@@ -99,12 +149,61 @@ class ModelBackend(Protocol):
 
 
 class OpenAICompatibleBackend:
-    """基于官方 OpenAI Python SDK 的兼容网关后端，禁用 SDK 自动重试。"""
+    """基于官方 OpenAI Python SDK 的兼容网关后端，禁用 SDK 自动重试，支持 JSON mode 自动降级。"""
 
     def __init__(self, base_url: str, api_key: str) -> None:
         self._api_key = api_key
         # max_retries=0：重试完全由 ModelClient 控制，确保每次重试重新预留预算。
         self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0)
+        self._json_mode_lock = threading.Lock()
+        self._no_json_mode: set[str] = set()
+        self._effort_override: dict[tuple[str, str], str] = {}
+
+    def _use_json_mode(self, model: str) -> bool:
+        with self._json_mode_lock:
+            return model not in self._no_json_mode
+
+    def _disable_json_mode(self, model: str) -> None:
+        with self._json_mode_lock:
+            self._no_json_mode.add(model)
+
+    def _resolve_effort(self, model: str, effort: str) -> str:
+        with self._json_mode_lock:
+            return self._effort_override.get((model, effort), effort)
+
+    def _record_effort_override(self, model: str, requested: str, fallback: str) -> None:
+        with self._json_mode_lock:
+            self._effort_override[(model, requested)] = fallback
+
+    @staticmethod
+    def _is_reasoning_effort_rejected(exc: Exception) -> bool:
+        status_code = getattr(exc, "status_code", None)
+        if status_code is None:
+            resp = getattr(exc, "response", None)
+            status_code = getattr(resp, "status_code", None) if resp is not None else None
+        exc_name = type(exc).__name__.lower()
+        msg_low = str(exc).lower()
+        if status_code not in (400, 422) and "badrequest" not in exc_name:
+            return False
+        return any(
+            tok in msg_low
+            for tok in ("reasoning_effort", "invalid option", "expected one of", "turn thinking off")
+        )
+
+    @staticmethod
+    def _is_json_mode_unsupported(exc: Exception) -> bool:
+        status_code = getattr(exc, "status_code", None)
+        if status_code is None:
+            resp = getattr(exc, "response", None)
+            status_code = getattr(resp, "status_code", None) if resp is not None else None
+        exc_name = type(exc).__name__.lower()
+        msg_low = str(exc).lower()
+        if status_code not in (400, 422) and "badrequest" not in exc_name:
+            return False
+        return any(
+            tok in msg_low
+            for tok in ("response_format", "json_object", "json mode", "unsupported", "not support")
+        )
 
     def complete(
         self,
@@ -116,16 +215,41 @@ class OpenAICompatibleBackend:
         temperature: float,
         timeout_seconds: float,
     ) -> RawBackendReply:
+        use_json_mode = self._use_json_mode(model)
+        eff = self._resolve_effort(model, reasoning_effort)
         create_kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "extra_body": {"reasoning_effort": reasoning_effort},
+            "extra_body": {"reasoning_effort": eff},
             "timeout": timeout_seconds,
         }
+        if use_json_mode:
+            create_kwargs["response_format"] = {"type": "json_object"}
         if max_tokens is not None and max_tokens > 0:
             create_kwargs["max_tokens"] = max_tokens
-        response = self._client.chat.completions.create(**create_kwargs)
+
+        # 自动兼容不同网关的关闭思考参数（比赛平台用 "none"，部分聚合网关用 "off"，均不支持时退回 "low"）
+        # 以及不支持 response_format=json_object 的网关降级。
+        response = None
+        for _ in range(4):
+            try:
+                response = self._client.chat.completions.create(**create_kwargs)
+                break
+            except Exception as exc:
+                if use_json_mode and self._is_json_mode_unsupported(exc):
+                    self._disable_json_mode(model)
+                    use_json_mode = False
+                    create_kwargs.pop("response_format", None)
+                    continue
+                if self._is_reasoning_effort_rejected(exc) and eff in ("none", "off"):
+                    next_eff = "off" if eff == "none" else "low"
+                    self._record_effort_override(model, reasoning_effort, next_eff)
+                    eff = next_eff
+                    create_kwargs["extra_body"] = {"reasoning_effort": eff}
+                    continue
+                raise
+        assert response is not None
         content = ""
         finish_reason: str | None = None
         if response.choices:
@@ -229,13 +353,66 @@ class MockModelBackend:
         )
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.IGNORECASE | re.DOTALL)
+
+
 def _extract_json_text(text: str) -> str:
-    stripped = text.strip()
-    if stripped.startswith("```"):
-        lines = stripped.splitlines()
+    """从模型输出中稳健提取顶层 JSON 对象文本（剥离 <think> 块、围栏及前后解释性文字，但不从截断外层中误拆内层对象）。"""
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
         if len(lines) >= 3 and lines[-1].strip() == "```":
-            return "\n".join(lines[1:-1]).strip()
-    return stripped
+            cleaned = "\n".join(lines[1:-1]).strip()
+    else:
+        fence_match = _CODE_FENCE_RE.search(cleaned)
+        if fence_match:
+            fenced = fence_match.group(1).strip()
+            if fenced.startswith("{"):
+                cleaned = fenced
+
+    if not cleaned:
+        return cleaned
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return cleaned
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    if start < 0:
+        return cleaned
+
+    decoder = json.JSONDecoder()
+    # 若文本本身以 '{' 开头，仅允许从首字符完整解码（允许尾部多余说明），严禁从截断外层 JSON 中误提内层字典。
+    if start == 0:
+        try:
+            obj, end = decoder.raw_decode(cleaned, 0)
+            if isinstance(obj, dict):
+                return cleaned[:end]
+        except json.JSONDecodeError:
+            return cleaned
+        return cleaned
+
+    # 前导存在自然语言说明时，依次尝试顶层 '{' 解码，取跨度最大的合法顶层对象。
+    best_span: str | None = None
+    pos = start
+    while pos >= 0 and pos < len(cleaned):
+        try:
+            obj, end = decoder.raw_decode(cleaned, pos)
+            if isinstance(obj, dict):
+                candidate = cleaned[pos:end]
+                if best_span is None or len(candidate) > len(best_span):
+                    best_span = candidate
+                pos = cleaned.find("{", end)
+                continue
+        except json.JSONDecodeError:
+            pass
+        pos = cleaned.find("{", pos + 1)
+
+    return best_span if best_span is not None else cleaned
 
 
 def _extract_retry_after_seconds(exc: Exception) -> float | None:
@@ -303,7 +480,7 @@ def is_fatal_stop_error(err: str | None) -> bool:
 
 
 class ModelClient:
-    """统一模型调用入口：严格固定模型名、接入预算预留与结算、线程安全 429 退避与脱敏错误。"""
+    """统一模型调用入口：支持多模型按阶段分层调度（Seed/Trace 极速降思考 + Audit/TA 旗舰提精）、按模型单价精确结算、线程安全 429 退避与脱敏错误。"""
 
     def __init__(
         self,
@@ -314,19 +491,27 @@ class ModelClient:
         available: bool = True,
         unavailable_reason: str | None = None,
         wire_model: str = FIXED_MODEL_NAME,
+        available_models: dict[str, str] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
     ) -> None:
         if model_config.name != FIXED_MODEL_NAME:
             raise ValueError(f"模型名称必须固定为 {FIXED_MODEL_NAME}")
-        if wire_model not in ALLOWED_WIRE_MODELS:
-            raise ValueError(f"线协议模型名称仅允许 {sorted(ALLOWED_WIRE_MODELS)}，收到 {wire_model!r}")
+        if canonicalize_wire_model(wire_model) is None:
+            raise ValueError(f"线协议模型名称不在允许白名单内，收到 {wire_model!r}")
         self._config = model_config
         self._budget = budget
         self._backend = backend
         self._available = available and backend is not None
         self._unavailable_reason = unavailable_reason
         self._wire_model = wire_model
+        if available_models is not None:
+            self._available_models = {
+                k: v for k, v in available_models.items() if k in MODEL_CATALOG and v
+            }
+        else:
+            canon = canonicalize_wire_model(wire_model) or FIXED_MODEL_NAME
+            self._available_models = {canon: wire_model}
         self._sleep = sleep_fn or time.sleep
         self._clock = clock_fn or time.monotonic
         self._rate_limit_lock = threading.Lock()
@@ -341,6 +526,7 @@ class ModelClient:
         *,
         use_mock: bool = False,
         mock_backend: MockModelBackend | None = None,
+        available_models: dict[str, str] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         clock_fn: Callable[[], float] | None = None,
     ) -> ModelClient:
@@ -350,6 +536,7 @@ class ModelClient:
                 budget=budget,
                 backend=mock_backend or MockModelBackend(),
                 available=True,
+                available_models=available_models,
                 sleep_fn=sleep_fn,
                 clock_fn=clock_fn,
             )
@@ -359,7 +546,8 @@ class ModelClient:
         api_key = environ.get("OPENAI_API_KEY", "").strip()
 
         wire_model, wire_err = resolve_wire_model(environ)
-        if wire_err is not None or wire_model is None:
+        resolved_map = resolve_available_models(environ)
+        if wire_err is not None or wire_model is None or not resolved_map:
             return cls(
                 model_config=model_config,
                 budget=budget,
@@ -385,6 +573,7 @@ class ModelClient:
             backend=OpenAICompatibleBackend(base_url=base_url, api_key=api_key),
             available=True,
             wire_model=wire_model,
+            available_models=resolved_map,
             sleep_fn=sleep_fn,
             clock_fn=clock_fn,
         )
@@ -400,6 +589,125 @@ class ModelClient:
     @property
     def wire_model(self) -> str:
         return self._wire_model
+
+    @property
+    def available_models(self) -> dict[str, str]:
+        return dict(self._available_models)
+
+    def _build_stage_candidates(
+        self,
+        *,
+        stage: ModelStage,
+        scenario: str,
+        scenario_cost_cap: float | None,
+        est_prompt: int,
+        est_output: int,
+        requested_effort: ReasoningEffort | None,
+    ) -> list[tuple[str, str, ReasoningEffort, float, float]]:
+        """按阶段与实时预算生成有序候选模型列表 [(canonical, wire, effort, in_rate, out_rate), ...]。"""
+
+        def _entry(canon: str, prefer_no_think: bool) -> tuple[str, str, ReasoningEffort, float, float] | None:
+            wire = self._available_models.get(canon)
+            spec: ModelSpec | None = MODEL_CATALOG.get(canon)
+            if not wire or spec is None:
+                return None
+            if requested_effort is not None:
+                eff: ReasoningEffort = requested_effort
+            elif prefer_no_think and spec.supports_no_thinking:
+                eff = "none"
+            else:
+                eff = self._config.reasoning_effort
+            # 硬保护：不支持关闭思考的模型（glm-5.3 / glm-5.3-flash 等）绝不传 none/off
+            if eff in ("none", "off") and not spec.supports_no_thinking:
+                eff = "low"
+            return (canon, wire, eff, spec.input_cny_per_million, spec.output_cny_per_million)
+
+        # 未启用分层路由、默认兼容调用或仅有一个模型时，沿用主模型
+        if not self._config.enable_tiered_routing or stage == "default" or len(self._available_models) <= 1:
+            primary_canon = canonicalize_wire_model(self._wire_model) or FIXED_MODEL_NAME
+            item = _entry(primary_canon, prefer_no_think=False)
+            if item is not None:
+                return [item]
+            return [
+                (
+                    FIXED_MODEL_NAME,
+                    self._wire_model,
+                    requested_effort or self._config.reasoning_effort,
+                    self._config.input_cny_per_million,
+                    self._config.output_cny_per_million,
+                )
+            ]
+
+        sc_rem = self._budget.scenario_remaining_cost_cny(scenario, scenario_cost_cap)
+        g_rem = self._budget.remaining_soft_cost_cny()
+        ordered: list[tuple[str, str, ReasoningEffort, float, float]] = []
+        seen: set[str] = set()
+
+        def _add(canon: str, *, prefer_no_think: bool) -> None:
+            if canon in seen:
+                return
+            ent = _entry(canon, prefer_no_think=prefer_no_think)
+            if ent is not None:
+                seen.add(canon)
+                ordered.append(ent)
+
+        if stage in ("seed", "trace"):
+            # Seed/Trace 优先用支持关闭思考（reasoning_effort="none"）的 deepseek-v4.1-flash 提速 3-5x；
+            # 若预算偏紧则平滑降级到最省钱的 glm-5.3-flash。
+            ds_spec = MODEL_CATALOG["deepseek-v4.1-flash"]
+            ds_est = self._budget.estimate_call_cost_cny(
+                est_prompt,
+                min(est_output, 1200),
+                input_cny_per_million=ds_spec.input_cny_per_million,
+                output_cny_per_million=ds_spec.output_cny_per_million,
+            )
+            min_sc = float(self._config.fast_stage_min_scenario_budget_cny)
+            if (
+                "deepseek-v4.1-flash" in self._available_models
+                and sc_rem >= max(min_sc, ds_est * 1.5)
+                and g_rem >= 1.5
+            ):
+                _add("deepseek-v4.1-flash", prefer_no_think=True)
+            _add("glm-5.3-flash", prefer_no_think=False)
+            _add("deepseek-v4.1-flash", prefer_no_think=True)
+            _add("hy4-flash", prefer_no_think=False)
+        elif stage in ("audit", "ta_tagger"):
+            # Audit / TA Tagger 是去误报与定战术的决胜环节，预算充裕时优先旗舰 glm-5.3，
+            # 预算不足或上游故障时平滑降级 deepseek-v4.1-flash -> glm-5.3-flash。
+            glm_spec = MODEL_CATALOG["glm-5.3"]
+            glm_est = self._budget.estimate_call_cost_cny(
+                est_prompt,
+                min(est_output, 2400 if stage == "audit" else 1400),
+                input_cny_per_million=glm_spec.input_cny_per_million,
+                output_cny_per_million=glm_spec.output_cny_per_million,
+            )
+            if stage == "audit":
+                # 为后续 TA Tagger 留出至少 ¥0.10 缓冲
+                sc_ok = sc_rem >= max(float(self._config.flagship_audit_min_scenario_budget_cny), glm_est + 0.10)
+                g_ok = g_rem >= float(self._config.flagship_min_global_budget_cny)
+            else:
+                sc_ok = sc_rem >= (glm_est + 0.01)
+                g_ok = g_rem >= max(1.0, float(self._config.flagship_min_global_budget_cny) * 0.5)
+            if "glm-5.3" in self._available_models and sc_ok and g_ok:
+                _add("glm-5.3", prefer_no_think=False)
+            # 若旗舰不可用或预算不够，先尝试 deepseek-v4.1-flash（low 思考），再兜底 glm-5.3-flash
+            ds_spec = MODEL_CATALOG["deepseek-v4.1-flash"]
+            ds_est = self._budget.estimate_call_cost_cny(
+                est_prompt,
+                min(est_output, 2000),
+                input_cny_per_million=ds_spec.input_cny_per_million,
+                output_cny_per_million=ds_spec.output_cny_per_million,
+            )
+            if "deepseek-v4.1-flash" in self._available_models and sc_rem >= ds_est + 0.01 and g_rem >= 0.5:
+                _add("deepseek-v4.1-flash", prefer_no_think=False)
+            _add("glm-5.3-flash", prefer_no_think=False)
+            _add("deepseek-v4.1-flash", prefer_no_think=False)
+            _add("hy4-flash", prefer_no_think=False)
+
+        if not ordered:
+            primary_canon = canonicalize_wire_model(self._wire_model) or FIXED_MODEL_NAME
+            _add(primary_canon, prefer_no_think=False)
+        return ordered
 
     def _compute_backoff_seconds(
         self,
@@ -445,11 +753,11 @@ class ModelClient:
         schema: type[SchemaT] | None = None,
         scenario_deadline: float | None = None,
         scenario_cost_cap: float | None = None,
+        stage: ModelStage = "default",
     ) -> ModelResponse:
-        """发起结构化 JSON 调用；默认不设客户端 max_tokens 截断上限，429/瞬时超时按指数退避重试。"""
-        effort: ReasoningEffort = reasoning_effort or self._config.reasoning_effort
-        if effort not in ALLOWED_REASONING_EFFORTS:
-            raise ValueError(f"非法的 reasoning_effort: {effort!r}")
+        """发起结构化 JSON 调用；支持按阶段多模型分层路由、精确单价结算、超短超时拦截与跨模型平滑降级。"""
+        if reasoning_effort is not None and reasoning_effort not in ALLOWED_REASONING_EFFORTS:
+            raise ValueError(f"非法的 reasoning_effort: {reasoning_effort!r}")
 
         if not self._available or self._backend is None:
             return ModelResponse(
@@ -461,8 +769,20 @@ class ModelClient:
 
         est_prompt = estimate_prompt_tokens(messages)
         cur_max_tokens: int | None = max(64, int(max_tokens)) if max_tokens is not None else None
-        attempts = 1 + self._config.retries
+        est_output_hint = cur_max_tokens if cur_max_tokens is not None else 2048
+        plan = self._build_stage_candidates(
+            stage=stage,
+            scenario=scenario,
+            scenario_cost_cap=scenario_cost_cap,
+            est_prompt=est_prompt,
+            est_output=est_output_hint,
+            requested_effort=reasoning_effort,
+        )
+        # 最多尝试主选模型 + 1 次跨模型降级（避免故障雪崩）
+        active_plan = plan[:2]
+
         last_error: str | None = None
+        last_model_name = active_plan[0][0] if active_plan else FIXED_MODEL_NAME
         acc_prompt = 0
         acc_completion = 0
         acc_reasoning = 0
@@ -471,6 +791,7 @@ class ModelClient:
         acc_usage_complete = True
         acc_api_calls = 0
         any_usage = False
+        is_http_backend = isinstance(self._backend, OpenAICompatibleBackend)
 
         def _make_usage() -> ModelUsage:
             return ModelUsage(
@@ -483,146 +804,193 @@ class ModelClient:
                 api_calls=acc_api_calls,
             )
 
-        for attempt_idx in range(attempts):
-            if not self._wait_if_rate_limited(scenario_deadline):
-                return ModelResponse(
-                    model=FIXED_MODEL_NAME,
-                    usage=_make_usage(),
-                    ok=False,
-                    degraded=True,
-                    error="剩余时间不足（限流退避后将越过截止时间），已跳过模型调用",
-                )
-
-            timeout = self._budget.effective_timeout(self._config.timeout_seconds, scenario_deadline)
-            if timeout <= 0.0:
-                return ModelResponse(
-                    model=FIXED_MODEL_NAME,
-                    usage=_make_usage(),
-                    ok=False,
-                    degraded=True,
-                    error="剩余时间不足，已跳过模型调用",
-                )
-
-            est_output_tokens = cur_max_tokens if cur_max_tokens is not None else 2048
-            est_cost = self._budget.estimate_call_cost_cny(est_prompt, est_output_tokens)
-            try:
-                reservation = self._budget.reserve(
-                    scenario=scenario,
-                    estimated_cost_cny=est_cost,
-                    scenario_deadline=scenario_deadline,
-                    scenario_cost_cap=scenario_cost_cap,
-                )
-            except BudgetExhaustedError as exc:
-                return ModelResponse(
-                    model=FIXED_MODEL_NAME,
-                    usage=_make_usage(),
-                    ok=False,
-                    degraded=True,
-                    error=str(exc),
-                )
-            acc_api_calls += 1
-
-            try:
-                reply = self._backend.complete(
-                    model=self._wire_model,
-                    messages=messages,
-                    max_tokens=cur_max_tokens,
-                    reasoning_effort=effort,
-                    temperature=self._config.temperature,
-                    timeout_seconds=timeout,
-                )
-            except Exception as exc:
-                settled_est = self._budget.settle(
-                    reservation,
-                    prompt_tokens=None,
-                    completion_tokens=None,
-                    usage_complete=False,
-                )
-                acc_est_cost += settled_est
-                acc_usage_complete = False
-                any_usage = True
-                last_error = redact_secrets(f"{type(exc).__name__}: {exc}")
-                is_retryable, is_rate_limit, retry_after = _classify_backend_exception(exc)
-                if not is_retryable or attempt_idx >= attempts - 1:
-                    break
-                delay = self._compute_backoff_seconds(
-                    attempt_idx,
-                    is_rate_limit=is_rate_limit,
-                    retry_after=retry_after,
-                )
-                if delay > 0.0:
-                    if is_rate_limit:
-                        with self._rate_limit_lock:
-                            self._rate_limit_until = max(
-                                self._rate_limit_until, self._clock() + delay
-                            )
-                    rem_after = self._budget.effective_timeout(
-                        max(self._config.timeout_seconds, delay + 5.0),
-                        scenario_deadline,
+        for plan_idx, (canon_name, wire_name, effort, in_rate, out_rate) in enumerate(active_plan):
+            last_model_name = canon_name
+            attempts = (1 + self._config.retries) if plan_idx == 0 else 1
+            local_max_tokens = cur_max_tokens
+            for attempt_idx in range(attempts):
+                if not self._wait_if_rate_limited(scenario_deadline):
+                    return ModelResponse(
+                        model=canon_name,
+                        usage=_make_usage(),
+                        ok=False,
+                        degraded=True,
+                        error="剩余时间不足（限流退避后将越过截止时间），已跳过模型调用",
                     )
-                    if rem_after <= delay + 1.0:
+
+                timeout = self._budget.effective_timeout(self._config.timeout_seconds, scenario_deadline)
+                if timeout <= 0.0:
+                    return ModelResponse(
+                        model=canon_name,
+                        usage=_make_usage(),
+                        ok=False,
+                        degraded=True,
+                        error="剩余时间不足，已跳过模型调用",
+                    )
+                # 真实 HTTP 网关拦截必败的超短剩余超时（如 rto=0.8s），避免发出注定截断的孤儿请求
+                if is_http_backend and self._config.min_viable_timeout_seconds > 0.0:
+                    if effort in ("none", "off"):
+                        min_viab = min(10.0, float(self._config.min_viable_timeout_seconds))
+                    elif stage in ("audit", "ta_tagger"):
+                        min_viab = max(14.0, float(self._config.min_viable_timeout_seconds))
+                    else:
+                        min_viab = max(16.0, float(self._config.min_viable_timeout_seconds))
+                    if timeout < min_viab:
+                        return ModelResponse(
+                            model=canon_name,
+                            usage=_make_usage(),
+                            ok=False,
+                            degraded=True,
+                            error=f"剩余时间不足（{timeout:.1f}s < 最小可用超时 {min_viab:.1f}s），已跳过模型调用",
+                        )
+
+                est_output_tokens = local_max_tokens if local_max_tokens is not None else 2048
+                est_cost = self._budget.estimate_call_cost_cny(
+                    est_prompt,
+                    est_output_tokens,
+                    input_cny_per_million=in_rate,
+                    output_cny_per_million=out_rate,
+                )
+                try:
+                    reservation = self._budget.reserve(
+                        scenario=scenario,
+                        estimated_cost_cny=est_cost,
+                        scenario_deadline=scenario_deadline,
+                        scenario_cost_cap=scenario_cost_cap,
+                        input_cny_per_million=in_rate,
+                        output_cny_per_million=out_rate,
+                    )
+                except BudgetExhaustedError as exc:
+                    last_error = str(exc)
+                    # 若是高价模型费用不足且还有更便宜的备选模型，平滑降级到下一候选
+                    if plan_idx < len(active_plan) - 1 and ("费用" in last_error or "配额" in last_error):
                         break
-                    self._sleep(delay)
-                continue
-
-            settled_cost = self._budget.settle(
-                reservation,
-                prompt_tokens=reply.prompt_tokens,
-                completion_tokens=reply.completion_tokens,
-                reasoning_tokens=reply.reasoning_tokens,
-                usage_complete=reply.usage_complete,
-            )
-            any_usage = True
-            if reply.prompt_tokens is not None:
-                acc_prompt += reply.prompt_tokens
-            if reply.completion_tokens is not None:
-                acc_completion += reply.completion_tokens
-            if reply.reasoning_tokens is not None:
-                acc_reasoning += reply.reasoning_tokens
-            if reply.usage_complete:
-                acc_cost += settled_cost
-            else:
-                acc_est_cost += settled_cost
-                acc_usage_complete = False
-
-            usage = _make_usage()
-
-            try:
-                raw_json = _extract_json_text(reply.content)
-                parsed_obj = json.loads(raw_json)
-                if not isinstance(parsed_obj, dict):
-                    raise ValueError("模型输出 JSON 顶层必须为对象")
-                if schema is not None:
-                    validated = schema.model_validate(parsed_obj)
-                    parsed_obj = validated.model_dump(mode="json")
-                return ModelResponse(
-                    model=FIXED_MODEL_NAME,
-                    content=reply.content,
-                    parsed=parsed_obj,
-                    usage=usage,
-                    ok=True,
-                    degraded=False,
-                )
-            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
-                truncated = reply.finish_reason == "length" or (
-                    cur_max_tokens is not None
-                    and reply.completion_tokens is not None
-                    and reply.completion_tokens >= cur_max_tokens - 16
-                )
-                if truncated:
-                    last_error = redact_secrets(
-                        f"模型输出因 max_tokens={cur_max_tokens} 截断导致解析失败: {exc}"
+                    return ModelResponse(
+                        model=canon_name,
+                        usage=_make_usage(),
+                        ok=False,
+                        degraded=True,
+                        error=last_error,
                     )
-                    if cur_max_tokens is not None:
-                        # 显式上限触发截断时，重试直接解除客户端 max_tokens 限制
-                        cur_max_tokens = None
-                        continue
-                    break
-                last_error = redact_secrets(f"模型输出解析失败: {exc}")
-                continue
+                acc_api_calls += 1
+
+                t_call_start = self._clock()
+                try:
+                    reply = self._backend.complete(
+                        model=wire_name,
+                        messages=messages,
+                        max_tokens=local_max_tokens,
+                        reasoning_effort=effort,
+                        temperature=self._config.temperature,
+                        timeout_seconds=timeout,
+                    )
+                except Exception as exc:
+                    waited_sec = max(0.0, self._clock() - t_call_start)
+                    settled_est = self._budget.settle(
+                        reservation,
+                        prompt_tokens=None,
+                        completion_tokens=None,
+                        usage_complete=False,
+                    )
+                    acc_est_cost += settled_est
+                    acc_usage_complete = False
+                    any_usage = True
+                    last_error = redact_secrets(f"{type(exc).__name__}: {exc}")
+                    is_retryable, is_rate_limit, retry_after = _classify_backend_exception(exc)
+                    if not is_retryable or attempt_idx >= attempts - 1:
+                        break
+                    is_timeout_exc = (
+                        isinstance(exc, TimeoutError)
+                        or "timeout" in type(exc).__name__.lower()
+                        or "timed out" in str(exc).lower()
+                        or "timeout" in str(exc).lower()
+                    )
+                    if is_timeout_exc and not is_rate_limit and waited_sec >= 60.0:
+                        rem_next = self._budget.effective_timeout(
+                            self._config.timeout_seconds, scenario_deadline
+                        )
+                        if rem_next < timeout * 1.15:
+                            break
+                    delay = self._compute_backoff_seconds(
+                        attempt_idx,
+                        is_rate_limit=is_rate_limit,
+                        retry_after=retry_after,
+                    )
+                    if delay > 0.0:
+                        if is_rate_limit:
+                            with self._rate_limit_lock:
+                                self._rate_limit_until = max(
+                                    self._rate_limit_until, self._clock() + delay
+                                )
+                        rem_after = self._budget.effective_timeout(
+                            max(self._config.timeout_seconds, delay + 5.0),
+                            scenario_deadline,
+                        )
+                        if rem_after <= delay + 1.0:
+                            break
+                        self._sleep(delay)
+                    continue
+
+                settled_cost = self._budget.settle(
+                    reservation,
+                    prompt_tokens=reply.prompt_tokens,
+                    completion_tokens=reply.completion_tokens,
+                    reasoning_tokens=reply.reasoning_tokens,
+                    usage_complete=reply.usage_complete,
+                )
+                any_usage = True
+                if reply.prompt_tokens is not None:
+                    acc_prompt += reply.prompt_tokens
+                if reply.completion_tokens is not None:
+                    acc_completion += reply.completion_tokens
+                if reply.reasoning_tokens is not None:
+                    acc_reasoning += reply.reasoning_tokens
+                if reply.usage_complete:
+                    acc_cost += settled_cost
+                else:
+                    acc_est_cost += settled_cost
+                    acc_usage_complete = False
+
+                usage = _make_usage()
+
+                try:
+                    raw_json = _extract_json_text(reply.content)
+                    parsed_obj = json.loads(raw_json)
+                    if not isinstance(parsed_obj, dict):
+                        raise ValueError("模型输出 JSON 顶层必须为对象")
+                    if schema is not None:
+                        validated = schema.model_validate(parsed_obj)
+                        parsed_obj = validated.model_dump(mode="json")
+                    return ModelResponse(
+                        model=canon_name,
+                        content=reply.content,
+                        parsed=parsed_obj,
+                        usage=usage,
+                        ok=True,
+                        degraded=False,
+                    )
+                except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                    truncated = reply.finish_reason == "length" or (
+                        local_max_tokens is not None
+                        and reply.completion_tokens is not None
+                        and reply.completion_tokens >= local_max_tokens - 16
+                    )
+                    if truncated:
+                        last_error = redact_secrets(
+                            f"模型输出因 max_tokens={local_max_tokens} 截断导致解析失败: {exc}"
+                        )
+                        if local_max_tokens is not None:
+                            local_max_tokens = None
+                            continue
+                        if attempt_idx < attempts - 1:
+                            local_max_tokens = 12288
+                            continue
+                        break
+                    last_error = redact_secrets(f"模型输出解析失败: {exc}")
+                    continue
 
         return ModelResponse(
-            model=FIXED_MODEL_NAME,
+            model=last_model_name,
             usage=ModelUsage(
                 prompt_tokens=acc_prompt if any_usage and acc_usage_complete else None,
                 completion_tokens=acc_completion if any_usage and acc_usage_complete else None,

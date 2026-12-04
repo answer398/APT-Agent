@@ -22,6 +22,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from submission_agent.provenance.audit.deterministic import DeterministicAuditor
+from submission_agent.provenance.audit.evidence import RawEvidenceVerifier
 from submission_agent.provenance.audit.models import AuditReport, EvidenceDecision
 from submission_agent.provenance.config import ExportConfig
 from submission_agent.provenance.models import (
@@ -40,43 +41,69 @@ _CONFIDENCE_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
 # 在每 TA Top-3 证据挑选时，若某关键边跨步骤复用（例如 LOAD_MODULE 同时涉及执行与侧载防御规避），
 # 优先保留与该战术定义最直接匹配的行为边，避免非主行为边挤占 Top-3 配额。
 _TACTIC_RELATION_AFFINITY: dict[str, dict[str, float]] = {
+    "TA0001": {
+        "ALERT_EVENT": 0.30,
+        "HTTP_REQUEST_OBSERVED": 0.28,
+        "HTTP_REQUEST": 0.25,
+        "SMTP_MESSAGE": 0.25,
+    },
     "TA0002": {
         "SPAWN": 0.25,
-        "EXEC_COMMAND_OBSERVED": 0.25,
+        "EXEC_COMMAND_OBSERVED": 0.28,
     },
     "TA0003": {
-        "CREATE_SERVICE": 0.28,
+        "CREATE_SERVICE": 0.30,
+        "SCHEDULED_TASK": 0.30,
+        "WMI_EVENT": 0.30,
+        "ACCOUNT_CHANGE": 0.28,
         "MODIFY_REGISTRY": 0.25,
         "CREATE_FILE": 0.20,
         "MODIFY_FILE": 0.20,
         "SPAWN": 0.18,
     },
     "TA0005": {
+        "LOG_CLEARED": 0.34,
+        "DEFENSE_IMPAIRMENT": 0.32,
         "LOAD_MODULE": 0.32,
         "DELETE_FILE": 0.30,
         "RENAME_FILE": 0.25,
-        "MODIFY_FILE": 0.22,
+        "MODIFY_FILE": 0.24,
         "MODIFY_REGISTRY": 0.22,
         "CREATE_FILE": 0.18,
     },
     "TA0006": {
+        "SERVICE_TICKET": 0.30,
+        "KERBEROS_TGT": 0.26,
         "READ_FILE": 0.25,
         "OPEN_PROCESS": 0.25,
+        "NETWORK_CONNECT": 0.20,
         "SPAWN": 0.20,
     },
     "TA0007": {
+        "ACCOUNT_ENUM": 0.28,
         "SPAWN": 0.22,
         "READ_FILE": 0.20,
         "EXEC_COMMAND_OBSERVED": 0.22,
     },
     "TA0008": {
-        "LOGIN": 0.25,
-        "EXPLICIT_CREDENTIAL_USE": 0.25,
+        "SHARE_ACCESS": 0.30,
+        "PIPE_EVENT": 0.28,
+        "LOGIN": 0.26,
+        "EXPLICIT_CREDENTIAL_USE": 0.26,
+        "TRANSFER_FILE": 0.24,
         "CONNECT": 0.20,
         "CONNECT_ATTEMPT": 0.20,
         "SPAWN": 0.18,
     },
+    "TA0010": {
+        "TRANSFER_FILE": 0.28,
+        "HTTP_REQUEST": 0.26,
+        "HTTP_REQUEST_OBSERVED": 0.26,
+        "NETWORK_CONNECT": 0.24,
+    },
     "TA0011": {
+        "ALERT_EVENT": 0.28,
+        "PIPE_EVENT": 0.26,
         "TLS_HANDSHAKE": 0.28,
         "CERT_OBSERVED": 0.25,
         "NETWORK_CONNECT": 0.25,
@@ -87,6 +114,8 @@ _TACTIC_RELATION_AFFINITY: dict[str, dict[str, float]] = {
         "TRANSFER_FILE": 0.22,
     },
     "TA0112": {
+        "DEFENSE_IMPAIRMENT": 0.32,
+        "LOG_CLEARED": 0.30,
         "SPAWN": 0.22,
         "MODIFY_FILE": 0.25,
         "MODIFY_REGISTRY": 0.25,
@@ -280,6 +309,7 @@ class StorylineExporter:
         audit_status: str | None = None,
         stop_reason: str = "COMPLETE",
         persist_selected: bool = True,
+        allow_degraded_seed_fallback: bool = False,
     ) -> ExportBundle:
         """从审计后的攻击图与硬校验报告构建最终预测与内部攻击图。"""
         warnings: list[str] = []
@@ -295,6 +325,14 @@ class StorylineExporter:
             ).upper() in ("APPLIED", "ACCEPTED"):
                 for eid in iss.get("edge_ids") or []:
                     audit_verified_eids.add(int(eid))
+        # 独立 Audit Agent 在 attack_steps 中显式采纳并归入战术的攻击边，同样视作经审计核验（防止 B 榜单日志源/单跳真实攻击被误当孤立未证实种子静默丢弃）
+        for raw_step in audit_attack_steps or []:
+            if isinstance(raw_step, dict):
+                for eid in raw_step.get("edge_ids") or []:
+                    try:
+                        audit_verified_eids.add(int(eid))
+                    except (TypeError, ValueError):
+                        continue
 
         seed_edge_ids: set[int] = {int(g["seed_edge_id"]) for g in graphs_raw}
         attack_member_meta: dict[int, dict[str, Any]] = {}
@@ -315,7 +353,7 @@ class StorylineExporter:
             for m in members:
                 eid = int(m["edge_id"])
                 role = str(m["role"])
-                if role == "ATTACK":
+                if role == "ATTACK" or (role == "DEFER" and eid in audit_verified_eids):
                     g_attack.append(eid)
                     edge_to_graphs.setdefault(eid, []).append(gid)
                     dec_id = m.get("decision_id")
@@ -380,10 +418,128 @@ class StorylineExporter:
         confirmed_attack_eids = set(attack_member_meta.keys()) - unverified_isolated_seed_eids
         blocked_eids = {int(e) for e in det_report.blocked_edge_ids}
 
+        # 安全降级兜底：仅当独立 Audit 异常超时/跳过（allow_degraded_seed_fallback=True）且确认攻击边为空时，
+        # 精选少量高置信、低蔓延度（host_spread <= 2）且未被 REJECT 的 SUSPICIOUS 种子边作为非零兜底导出；
+        # 当独立 Audit 正常运行并主动剔除误报时，严禁触发本兜底。
+        fallback_extra_decisions: list[EvidenceDecision] = []
+        if allow_degraded_seed_fallback and not confirmed_attack_eids:
+            defer_seed_to_graphs: dict[int, list[int]] = {}
+            rejected_eids: set[int] = set()
+            for g in graphs_raw:
+                gid = int(g["graph_id"])
+                for m in self._store.list_graph_members(gid):
+                    meid = int(m["edge_id"])
+                    mrole = str(m["role"])
+                    if mrole == "REJECT":
+                        rejected_eids.add(meid)
+                    elif mrole in ("DEFER", "ATTACK"):
+                        defer_seed_to_graphs.setdefault(meid, []).append(gid)
+
+            candidate_seeds: list[tuple[float, int, str]] = []
+            for s in self._store.list_seeds(self._run_id):
+                seid = int(s["edge_id"])
+                if seid in blocked_eids or seid in rejected_eids:
+                    continue
+                if seid not in defer_seed_to_graphs and seid not in unverified_isolated_seed_eids:
+                    continue
+                if (
+                    str(s.get("verdict") or "").upper() == "SUSPICIOUS"
+                    and str(s.get("confidence") or "").upper() == "HIGH"
+                ):
+                    candidate_seeds.append(
+                        (
+                            float(s.get("priority") or 0.0),
+                            seid,
+                            str(s.get("reason") or "高置信 SUSPICIOUS 种子降级兜底"),
+                        )
+                    )
+            if candidate_seeds:
+                cand_eids = [seid for _, seid, _ in candidate_seeds]
+                prev_map = self._repo.get_edge_prevalence_batch(cand_eids)
+                candidate_seeds.sort(key=lambda item: (-item[0], item[1]))
+                picked_fallback: list[tuple[int, str]] = []
+                for _prio, seid, reason in candidate_seeds:
+                    spread = int(prev_map.get(seid, {}).get("host_spread", 1))
+                    if spread > 2:
+                        continue
+                    picked_fallback.append((seid, reason))
+                    if len(picked_fallback) >= 6:
+                        break
+                if picked_fallback:
+                    verifier = RawEvidenceVerifier(
+                        self._repo,
+                        valid_physical_ids=self._valid_pids,
+                    )
+                    for seid, reason in picked_fallback:
+                        ev_resp = self._repo.get_evidence(seid, limit=6)
+                        verified_any = False
+                        for ev in ev_resp["items"]:
+                            pid = str(ev["physical_id"])
+                            ver = verifier.verify(pid)
+                            if not ver.valid:
+                                continue
+                            fallback_extra_decisions.append(
+                                EvidenceDecision(
+                                    edge_id=seid,
+                                    physical_id=pid,
+                                    role=str(ev.get("role") or "DIRECT"),
+                                    exportable=True,
+                                    reasons=[],
+                                    filepath=ver.filepath,
+                                    record_index=ver.record_index,
+                                    source=ver.source,
+                                    parse_status=ver.parse_status,
+                                )
+                            )
+                            verified_any = True
+                        if verified_any:
+                            confirmed_attack_eids.add(seid)
+                            gids = sorted(set(defer_seed_to_graphs.get(seid, [])))
+                            edge_to_graphs.setdefault(seid, gids)
+                            attack_member_meta[seid] = {
+                                "edge_id": seid,
+                                "confidence": "MEDIUM",
+                                "reason": reason,
+                                "graph_ids": gids,
+                            }
+                    if confirmed_attack_eids:
+                        warnings.append(
+                            f"Audit 异常降级：启用 {len(confirmed_attack_eids)} 条高置信单主机 SUSPICIOUS 种子安全兜底导出"
+                        )
+
+        # 若有经独立 Audit 显式采纳的 DEFER 攻击边尚未进入 det_report.evidence_decisions，按同等 RawEvidenceVerifier 硬校验补全
+        covered_det_eids = {d.edge_id for d in (*det_report.evidence_decisions, *fallback_extra_decisions)}
+        missing_verified_eids = sorted((confirmed_attack_eids - blocked_eids) - covered_det_eids)
+        if missing_verified_eids:
+            verifier = RawEvidenceVerifier(
+                self._repo,
+                valid_physical_ids=self._valid_pids,
+            )
+            for meid in missing_verified_eids:
+                ev_resp = self._repo.get_evidence(meid, limit=6)
+                for ev in ev_resp["items"]:
+                    pid = str(ev["physical_id"])
+                    ver = verifier.verify(pid)
+                    if not ver.valid:
+                        continue
+                    fallback_extra_decisions.append(
+                        EvidenceDecision(
+                            edge_id=meid,
+                            physical_id=pid,
+                            role=str(ev.get("role") or "DIRECT"),
+                            exportable=True,
+                            reasons=[],
+                            filepath=ver.filepath,
+                            record_index=ver.record_index,
+                            source=ver.source,
+                            parse_status=ver.parse_status,
+                        )
+                    )
+
         # 建立 edge_id -> 可导出 EvidenceDecision 列表（全部经过 4.1 原文/索引/边映射硬校验）
         exportable_by_edge: dict[int, list[EvidenceDecision]] = {}
         all_decisions_by_pid: dict[str, list[EvidenceDecision]] = {}
-        for dec in det_report.evidence_decisions:
+        for dec in (*det_report.evidence_decisions, *fallback_extra_decisions):
             all_decisions_by_pid.setdefault(dec.physical_id, []).append(dec)
             if not dec.exportable:
                 continue

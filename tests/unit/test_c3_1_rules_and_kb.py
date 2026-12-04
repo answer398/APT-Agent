@@ -529,3 +529,113 @@ def test_c31_5_parser_field_completeness_and_v1_ablation_compatibility() -> None
     assert v2_cfg.ruleset_version == "v2"
     v1_cfg = load_ruleset(Path(__file__).resolve().parents[2] / "submission_agent" / "provenance" / "configs" / "rules_v1.yaml")
     assert v1_cfg.ruleset_version == "v1"
+
+
+def test_v4_shadow_read_only_does_not_fire_high_impact_cmd(tmp_path: Path) -> None:
+    """孤立只读 `cat /etc/shadow` 不应命中 severity=84 的 exec_powershell_scriptblock_or_impact_cmd；
+    而主动打包/复制/管道外传 `/etc/shadow`（如 tar/base64/管道）应精准命中。"""
+    db = _MiniFactDB(tmp_path / "shadow_fp.sqlite")
+    h1 = db.add_entity("HOST", "host:lnx", "app-lnx-02")
+    p_bash = db.add_entity("PROCESS", "proc:bash", "/bin/bash", host_id=h1)
+    p_cat = db.add_entity("PROCESS", "proc:cat", "/usr/bin/cat", host_id=h1)
+    p_tar = db.add_entity("PROCESS", "proc:tar", "/usr/bin/tar", host_id=h1)
+
+    e_readonly, _ = db.add_edge(
+        "SPAWN",
+        p_bash,
+        p_cat,
+        host_id=h1,
+        start_us=100_000_000,
+        attrs={"effective_command_line": "cat /etc/shadow"},
+    )
+    e_stage, _ = db.add_edge(
+        "EXEC_COMMAND_OBSERVED",
+        p_bash,
+        p_tar,
+        host_id=h1,
+        start_us=101_000_000,
+        attrs={"effective_command_line": "tar -czf /tmp/.stage.tgz /tmp/.db_dump.sql /etc/shadow"},
+    )
+    e_pipe, _ = db.add_edge(
+        "SPAWN",
+        p_bash,
+        p_cat,
+        host_id=h1,
+        start_us=102_000_000,
+        attrs={"effective_command_line": "cat /etc/shadow | base64 -w0"},
+    )
+    db_path = db.finalize()
+    hits, _ = run_rule_detection(db_path, feature_version="v2", persist=False)
+    hit_pairs = {(h.anchor_edge_id, h.rule_id) for h in hits}
+    assert (e_readonly, "exec_powershell_scriptblock_or_impact_cmd") not in hit_pairs
+    assert (e_stage, "exec_powershell_scriptblock_or_impact_cmd") in hit_pairs
+    assert (e_pipe, "exec_powershell_scriptblock_or_impact_cmd") in hit_pairs
+
+
+def test_v4_lsass_builtin_ntds_and_cap_registry_writes_excluded(tmp_path: Path) -> None:
+    """Windows 内置 lsass.exe 写回默认 NTDS\\ServiceDll=ntdsa.dll 或 CentralizedAccessPolicies 不应误报；
+    而篡改 NTDS\\ServiceDll 为外部路径或修改 Control\\Lsa\\Security Packages 仍必须命中。"""
+    db = _MiniFactDB(tmp_path / "lsass_reg_fp.sqlite")
+    h1 = db.add_entity("HOST", "host:win", "wks-fin-01")
+    p_lsass = db.add_entity("PROCESS", "proc:lsass", "C:\\Windows\\System32\\lsass.exe", host_id=h1)
+    p_reg = db.add_entity("PROCESS", "proc:reg", "C:\\Windows\\System32\\reg.exe", host_id=h1)
+
+    r_ntds = db.add_entity(
+        "REGISTRY",
+        "reg:ntds",
+        "HKLM\\System\\CurrentControlSet\\Services\\NTDS\\Parameters\\ServiceDll",
+        host_id=h1,
+    )
+    r_cap = db.add_entity(
+        "REGISTRY",
+        "reg:cap",
+        "HKLM\\System\\CurrentControlSet\\Control\\Lsa\\CentralizedAccessPolicies\\MaxDataSize",
+        host_id=h1,
+    )
+    r_ssp = db.add_entity(
+        "REGISTRY",
+        "reg:ssp",
+        "HKLM\\System\\CurrentControlSet\\Control\\Lsa\\Security Packages",
+        host_id=h1,
+    )
+
+    e_benign_ntds, _ = db.add_edge(
+        "MODIFY_REGISTRY",
+        p_lsass,
+        r_ntds,
+        host_id=h1,
+        start_us=100_000_000,
+        attrs={"details": "%%systemroot%%\\system32\\ntdsa.dll"},
+    )
+    e_benign_cap, _ = db.add_edge(
+        "MODIFY_REGISTRY",
+        p_lsass,
+        r_cap,
+        host_id=h1,
+        start_us=101_000_000,
+        attrs={"details": "DWORD (0x00000000)"},
+    )
+    e_evil_ntds, _ = db.add_edge(
+        "MODIFY_REGISTRY",
+        p_lsass,
+        r_ntds,
+        host_id=h1,
+        start_us=102_000_000,
+        attrs={"details": "C:\\Users\\Public\\evil_ntds.dll"},
+    )
+    e_evil_ssp, _ = db.add_edge(
+        "MODIFY_REGISTRY",
+        p_reg,
+        r_ssp,
+        host_id=h1,
+        start_us=103_000_000,
+        attrs={"details": "kerberos msv1_0 evilssp"},
+    )
+
+    db_path = db.finalize()
+    hits, _ = run_rule_detection(db_path, feature_version="v2", persist=False)
+    hit_pairs = {(h.anchor_edge_id, h.rule_id) for h in hits}
+    assert (e_benign_ntds, "reg_persistence_or_defense_modify") not in hit_pairs
+    assert (e_benign_cap, "reg_persistence_or_defense_modify") not in hit_pairs
+    assert (e_evil_ntds, "reg_persistence_or_defense_modify") in hit_pairs
+    assert (e_evil_ssp, "reg_persistence_or_defense_modify") in hit_pairs

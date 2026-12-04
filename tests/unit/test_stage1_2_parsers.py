@@ -162,12 +162,23 @@ class TestEcarParser:
             assert c.outcome == "unknown"
 
     def test_ecar_unknown_combination_falls_back_to_observed_event(self) -> None:
-        payload = {
+        pipe_payload = {
             "timestamp_ms": 1717000000100,
             "id": "11111111-1111-1111-1111-111111111111",
             "hostname": "DC-01",
             "object": "PIPE",
             "action": "CONNECT",
+            "properties": {"pipe_name": "\\\\pipe\\\\msagent_123"},
+        }
+        pipe_cands = parse_record(_raw("data/DC-01/ecar.json", "ECAR", json.dumps(pipe_payload)))
+        assert pipe_cands[0].relation == "PIPE_EVENT"
+
+        payload = {
+            "timestamp_ms": 1717000000100,
+            "id": "11111111-1111-1111-1111-111111111112",
+            "hostname": "DC-01",
+            "object": "CUSTOM_WIDGET",
+            "action": "FROBNICATE",
             "properties": {},
         }
         cands = parse_record(_raw("data/DC-01/ecar.json", "ECAR", json.dumps(payload)))

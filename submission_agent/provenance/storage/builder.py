@@ -5,9 +5,11 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import multiprocessing
 import pickle
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Iterable, Iterator
@@ -50,6 +52,52 @@ _INSERT_RAW_SQL = (
     "observed_us, raw_text, raw_hash, parse_status, parse_error) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
 )
+
+
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
+_GC_LOCK = threading.Lock()
+_GC_SUPPRESS_DEPTH = 0
+_GC_RESTORE_ENABLED = False
+
+
+def _suppress_gc_enter() -> bool:
+    """线程安全地暂停循环 GC（引用计数仍即时回收无环对象）。"""
+    global _GC_SUPPRESS_DEPTH, _GC_RESTORE_ENABLED
+    with _GC_LOCK:
+        if _GC_SUPPRESS_DEPTH == 0:
+            _GC_RESTORE_ENABLED = gc.isenabled()
+            if _GC_RESTORE_ENABLED:
+                gc.disable()
+        _GC_SUPPRESS_DEPTH += 1
+        return True
+
+
+def _suppress_gc_exit() -> None:
+    global _GC_SUPPRESS_DEPTH, _GC_RESTORE_ENABLED
+    should_collect = False
+    with _GC_LOCK:
+        if _GC_SUPPRESS_DEPTH > 0:
+            _GC_SUPPRESS_DEPTH -= 1
+        if _GC_SUPPRESS_DEPTH == 0 and _GC_RESTORE_ENABLED:
+            gc.enable()
+            _GC_RESTORE_ENABLED = False
+            should_collect = True
+    if should_collect:
+        gc.collect()
+
+
+def _clamp_sqlite_int(val: Any) -> int | None:
+    """防止极端时间戳/PID/端口超出 SQLite 64 位有符号整数上限导致 OverflowError。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if type(val) is int:
+        return val if _SQLITE_INT64_MIN <= val <= _SQLITE_INT64_MAX else None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return iv if _SQLITE_INT64_MIN <= iv <= _SQLITE_INT64_MAX else None
 
 
 def _sha256_text(text: str) -> str:
@@ -105,6 +153,7 @@ def _parse_file_worker(
     pos_map: dict[int, tuple[str, ...]],
     raw_stage_path_str: str,
     raw_chunk_size: int = 5000,
+    strict_xml: bool = True,
 ) -> tuple[str, int, int, int, list[ObservationCandidate], str]:
     """子进程单文件单遍解析 worker。
 
@@ -121,7 +170,9 @@ def _parse_file_worker(
     parse_error = 0
 
     with stage_path.open("wb") as stage_f:
-        for raw, cands in iter_parsed_file_records(filepath, disk_path, pos_map):
+        for raw, cands in iter_parsed_file_records(
+            filepath, disk_path, pos_map, strict_xml=strict_xml
+        ):
             obs_status = "OK"
             if any(c.parse_status == "ERROR" for c in cands):
                 obs_status = "ERROR"
@@ -132,7 +183,7 @@ def _parse_file_worker(
             else:
                 parse_ok += 1
 
-            first_ts = cands[0].observed_us if cands else None
+            first_ts = _clamp_sqlite_int(cands[0].observed_us) if cands else None
             first_host = cands[0].host_key if cands else None
             rhash = _sha256_text(raw.raw_text)
 
@@ -151,7 +202,7 @@ def _parse_file_worker(
                     (
                         pid,
                         raw.filepath,
-                        raw.record_index,
+                        _clamp_sqlite_int(raw.record_index),
                         raw.source,
                         first_host,
                         first_ts,
@@ -261,6 +312,8 @@ def build_scenario_db(
     enable_fts5: bool = True,
     run_benchmark: bool = True,
     max_workers: int | None = None,
+    strict_xml: bool = True,
+    allow_partial_index: bool = False,
 ) -> BuildReport:
     """执行完整阶段 1（1.1 -> 1.2 -> 1.3 -> 1.4 -> 1.5），校验通过后原子发布 provenance.sqlite。"""
     t_total = time.monotonic()
@@ -285,10 +338,17 @@ def build_scenario_db(
 
     indexed_files = idx.indexed_files
     file_specs: list[tuple[str, Path, int]] = []
+    missing_file_warnings: list[str] = []
     total_input_bytes = 0
     for fp in indexed_files:
         dp = idx.resolve_disk_path(fp)
-        sz = dp.stat().st_size if dp.is_file() else 0
+        if not dp.is_file():
+            if allow_partial_index:
+                missing_file_warnings.append(f"indexed file missing on disk: {fp}")
+                continue
+            sz = 0
+        else:
+            sz = dp.stat().st_size
         total_input_bytes += sz
         file_specs.append((fp, dp, sz))
 
@@ -325,9 +385,7 @@ def build_scenario_db(
     published_ready = False
     # 阶段 1 建库期构造数十万无环临时对象，频繁触发 gen-2 循环 GC 会带来显著额外停顿；
     # 期间由引用计数即时回收无环对象，建库结束（含异常路径）在 finally 恢复 GC 并主动回收。
-    gc_was_enabled = gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
+    _suppress_gc_enter()
 
     try:
         # 延迟 FTS5 建表至全部批量插入完成后统一构建
@@ -340,7 +398,11 @@ def build_scenario_db(
             dispatch_specs = sorted(file_specs, key=lambda item: (-item[2], item[0]))
             obs_by_file: dict[str, list[ObservationCandidate]] = {}
 
-            with ProcessPoolExecutor(max_workers=effective_workers) as executor:
+            # 显式使用 spawn 上下文，避免多线程调度器运行期间在 Linux 容器内 fork 导致死锁
+            with ProcessPoolExecutor(
+                max_workers=effective_workers,
+                mp_context=multiprocessing.get_context("spawn"),
+            ) as executor:
                 future_map = {}
                 for f_idx, (fp, dp, _sz) in enumerate(dispatch_specs):
                     stage_file = tmp_stage_dir / f"raw_{f_idx:04d}.pkl"
@@ -351,11 +413,19 @@ def build_scenario_db(
                         idx.get_file_positions(fp),
                         str(stage_file),
                         batch_size,
+                        strict_xml,
                     )
                     future_map[fut] = fp
 
                 for fut in as_completed(future_map):
-                    fp, f_ok, f_partial, f_err, file_obs, stage_path_str = fut.result()
+                    fp = future_map[fut]
+                    try:
+                        fp, f_ok, f_partial, f_err, file_obs, stage_path_str = fut.result()
+                    except Exception as exc:
+                        if allow_partial_index:
+                            missing_file_warnings.append(f"file parse skipped ({fp}): {exc}")
+                            continue
+                        raise
                     parse_ok += f_ok
                     parse_partial += f_partial
                     parse_error += f_err
@@ -372,47 +442,55 @@ def build_scenario_db(
             with conn:
                 for fp, dp, _sz in file_specs:
                     pos_map = idx.get_file_positions(fp)
-                    for raw, cands in iter_parsed_file_records(fp, dp, pos_map):
-                        obs_status = "OK"
-                        if any(c.parse_status == "ERROR" for c in cands):
-                            obs_status = "ERROR"
-                            parse_error += 1
-                        elif any(c.parse_status == "PARTIAL" for c in cands):
-                            obs_status = "PARTIAL"
-                            parse_partial += 1
-                        else:
-                            parse_ok += 1
+                    try:
+                        for raw, cands in iter_parsed_file_records(
+                            fp, dp, pos_map, strict_xml=strict_xml
+                        ):
+                            obs_status = "OK"
+                            if any(c.parse_status == "ERROR" for c in cands):
+                                obs_status = "ERROR"
+                                parse_error += 1
+                            elif any(c.parse_status == "PARTIAL" for c in cands):
+                                obs_status = "PARTIAL"
+                                parse_partial += 1
+                            else:
+                                parse_ok += 1
 
-                        first_ts = cands[0].observed_us if cands else None
-                        first_host = cands[0].host_key if cands else None
-                        rhash = _sha256_text(raw.raw_text)
+                            first_ts = _clamp_sqlite_int(cands[0].observed_us) if cands else None
+                            first_host = cands[0].host_key if cands else None
+                            rhash = _sha256_text(raw.raw_text)
 
-                        for c in cands:
-                            c.attributes.pop("event_data", None)
-                            c.attributes.pop("properties", None)
-                        observations.extend(cands)
+                            for c in cands:
+                                c.attributes.pop("event_data", None)
+                                c.attributes.pop("properties", None)
+                            observations.extend(cands)
 
-                        for pid in raw.physical_ids:
-                            if pid in seen_raw_pids:
-                                continue
-                            seen_raw_pids.add(pid)
-                            raw_chunk.append(
-                                (
-                                    pid,
-                                    raw.filepath,
-                                    raw.record_index,
-                                    raw.source,
-                                    first_host,
-                                    first_ts,
-                                    raw.raw_text,
-                                    rhash,
-                                    obs_status,
-                                    raw.parse_error,
+                            for pid in raw.physical_ids:
+                                if pid in seen_raw_pids:
+                                    continue
+                                seen_raw_pids.add(pid)
+                                raw_chunk.append(
+                                    (
+                                        pid,
+                                        raw.filepath,
+                                        _clamp_sqlite_int(raw.record_index),
+                                        raw.source,
+                                        first_host,
+                                        first_ts,
+                                        raw.raw_text,
+                                        rhash,
+                                        obs_status,
+                                        raw.parse_error,
+                                    )
                                 )
-                            )
-                            if len(raw_chunk) >= batch_size:
-                                conn.executemany(_INSERT_RAW_SQL, raw_chunk)
-                                raw_chunk.clear()
+                                if len(raw_chunk) >= batch_size:
+                                    conn.executemany(_INSERT_RAW_SQL, raw_chunk)
+                                    raw_chunk.clear()
+                    except Exception as exc:
+                        if allow_partial_index:
+                            missing_file_warnings.append(f"file parse skipped ({fp}): {exc}")
+                            continue
+                        raise
                 if raw_chunk:
                     conn.executemany(_INSERT_RAW_SQL, raw_chunk)
                     raw_chunk.clear()
@@ -454,8 +532,8 @@ def build_scenario_db(
                     e.canonical_key,
                     e.display_name,
                     e.host_id,
-                    e.first_us,
-                    e.last_us,
+                    _clamp_sqlite_int(e.first_us),
+                    _clamp_sqlite_int(e.last_us),
                     _dumps_dict(e.attrs),
                 )
                 for e in (*host_ents, *other_ents)
@@ -473,8 +551,8 @@ def build_scenario_db(
                     a.entity_id,
                     a.namespace,
                     a.alias_key,
-                    a.valid_from_us,
-                    a.valid_to_us,
+                    _clamp_sqlite_int(a.valid_from_us),
+                    _clamp_sqlite_int(a.valid_to_us),
                     a.status,
                     _dumps_dict(a.basis),
                 )
@@ -492,10 +570,10 @@ def build_scenario_db(
                 (
                     p.entity_id,
                     p.host_id,
-                    p.pid,
-                    p.start_us,
-                    p.end_us,
-                    p.upper_bound_us,
+                    _clamp_sqlite_int(p.pid),
+                    _clamp_sqlite_int(p.start_us),
+                    _clamp_sqlite_int(p.end_us),
+                    _clamp_sqlite_int(p.upper_bound_us),
                     p.image_key,
                     p.parent_id,
                     p.status,
@@ -516,9 +594,9 @@ def build_scenario_db(
                     s.host_id,
                     s.logon_id,
                     s.session_id_raw,
-                    s.generation,
-                    s.start_us,
-                    s.end_us,
+                    _clamp_sqlite_int(s.generation),
+                    _clamp_sqlite_int(s.start_us),
+                    _clamp_sqlite_int(s.end_us),
                     s.user_id,
                 )
                 for s in registry.sessions.values()
@@ -534,10 +612,10 @@ def build_scenario_db(
             (
                 (
                     fv.file_entity_id,
-                    fv.version_index,
-                    fv.start_us,
-                    fv.last_write_us,
-                    fv.deleted_us,
+                    _clamp_sqlite_int(fv.version_index),
+                    _clamp_sqlite_int(fv.start_us),
+                    _clamp_sqlite_int(fv.last_write_us),
+                    _clamp_sqlite_int(fv.deleted_us),
                     _dumps_list(fv.evidence_ids),
                 )
                 for versions in registry.file_versions.values()
@@ -557,8 +635,8 @@ def build_scenario_db(
                     ls.host_id,
                     ls.host_name,
                     ls.mac,
-                    ls.valid_from_us,
-                    ls.valid_to_us,
+                    _clamp_sqlite_int(ls.valid_from_us),
+                    _clamp_sqlite_int(ls.valid_to_us),
                     _dumps_list(ls.physical_ids),
                 )
                 for ls in registry.ip_leases
@@ -577,12 +655,12 @@ def build_scenario_db(
                     e.attrs.get("sensor"),
                     e.attrs.get("uid"),
                     e.attrs.get("src_ip"),
-                    e.attrs.get("src_port"),
+                    _clamp_sqlite_int(e.attrs.get("src_port")),
                     e.attrs.get("dst_ip"),
-                    e.attrs.get("dst_port"),
+                    _clamp_sqlite_int(e.attrs.get("dst_port")),
                     e.attrs.get("proto"),
-                    e.first_us,
-                    e.last_us,
+                    _clamp_sqlite_int(e.first_us),
+                    _clamp_sqlite_int(e.last_us),
                     _dumps_dict(e.attrs),
                 )
                 for e in registry.entities.values()
@@ -602,9 +680,9 @@ def build_scenario_db(
                     o.obs_index,
                     o.source,
                     o.native_key,
-                    o.observed_us,
-                    o.start_us,
-                    o.precision_us,
+                    _clamp_sqlite_int(o.observed_us),
+                    _clamp_sqlite_int(o.start_us),
+                    _clamp_sqlite_int(o.precision_us),
                     o.relation,
                     _dumps_dict(o.context),
                     o.resolution_status,
@@ -637,11 +715,11 @@ def build_scenario_db(
                     edge.relation,
                     edge.subject_id,
                     edge.object_id,
-                    edge.start_us,
-                    edge.end_us,
-                    edge.observed_min_us,
-                    edge.observed_max_us,
-                    edge.precision_us,
+                    _clamp_sqlite_int(edge.start_us),
+                    _clamp_sqlite_int(edge.end_us),
+                    _clamp_sqlite_int(edge.observed_min_us),
+                    _clamp_sqlite_int(edge.observed_max_us),
+                    _clamp_sqlite_int(edge.precision_us),
                     edge.host_id,
                     edge.user_id,
                     edge.session_id,
@@ -716,10 +794,10 @@ def build_scenario_db(
                     g.group_id,
                     g.signature,
                     g.relation,
-                    g.bucket_us,
-                    g.first_us,
-                    g.last_us,
-                    g.occurrence_count,
+                    _clamp_sqlite_int(g.bucket_us),
+                    _clamp_sqlite_int(g.first_us),
+                    _clamp_sqlite_int(g.last_us),
+                    _clamp_sqlite_int(g.occurrence_count) or 0,
                     _dumps_dict(g.stats),
                 )
                 for g in dedup_res.groups
@@ -805,21 +883,24 @@ def build_scenario_db(
                 tmp_db_path.unlink()
             except OSError:
                 pass
-        if gc_was_enabled:
-            gc.enable()
-            gc.collect()
+        _suppress_gc_exit()
+
+    if missing_file_warnings:
+        integrity_errors.extend(missing_file_warnings)
 
     missing_ids_count = max(0, idx.valid_count - raw_in_db)
     if raw_in_db != idx.valid_count:
-        integrity_ok = False
         integrity_errors.append(
             f"raw_evidence count ({raw_in_db}) != valid_index_count ({idx.valid_count})"
         )
+        if not (allow_partial_index and raw_in_db > 0):
+            integrity_ok = False
     if retained_in_db != idx.valid_count:
-        integrity_ok = False
         integrity_errors.append(
             f"edge_evidence distinct physical_id ({retained_in_db}) != valid_index_count ({idx.valid_count})"
         )
+        if not (allow_partial_index and retained_in_db > 0):
+            integrity_ok = False
 
     # 校验通过才原子发布；失败保留错误信息且不覆盖旧库
     explain_plans: dict[str, list[str]] = {}

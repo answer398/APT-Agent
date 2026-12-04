@@ -95,13 +95,13 @@ def compute_stage_time_guardrails(
     seed_deadline = min(workflow_start + seed_window, scenario_deadline - audit_reserve)
     trace_deadline = scenario_deadline - audit_reserve
 
-    # Audit 首轮完成后的反馈回路（RESEED/REQUERY）仍须为后续复审保留独立 Audit 窗口
-    feedback_audit_reserve = min(audit_reserve, max(min(28.0, audit_reserve), audit_reserve * 0.65))
+    # Audit 首轮完成后的反馈回路（RESEED/REQUERY）仍须为后续复审 + TA Tagger 保留充足独立窗口（>=65s）
+    feedback_audit_reserve = min(audit_reserve, max(min(65.0, audit_reserve), audit_reserve * 0.68))
     feedback_deadline = min(scenario_deadline, max(trace_deadline, scenario_deadline - feedback_audit_reserve))
 
-    # 仅在剩余子阶段时间足以完成一次完整模型调用（默认 >= 18s，极小测试窗口按 20% 缩放）时启动新波次，
-    # 避免在临近子阶段截止线时发出注定中途超时的请求污染 usage_complete。
-    eff_headroom = min(float(budget_cfg.min_call_headroom_seconds), total_avail * 0.20)
+    # 仅在剩余子阶段时间足以完成一次完整模型调用（默认 >= 18s，紧张窗口按非 Audit 时间 12% 缩放）时启动新波次，
+    # 避免在临近子阶段截止线时发出注定中途超时的请求污染 usage_complete，同时杜绝紧窗口下 Trace 被 headroom 数学跳过。
+    eff_headroom = min(float(budget_cfg.min_call_headroom_seconds), non_audit * 0.12)
     seed_headroom = eff_headroom
     trace_headroom = eff_headroom
     return StageTimeGuardrails(
@@ -388,10 +388,20 @@ class WorkflowRuntime:
         g = self.guardrails
         if audit_round == 0:
             if is_first_wave:
-                # 首波 Seed 在绝不越过 trace_deadline（不侵占 Audit 窗口）的前提下，给予充足在途超时，
-                # 避免高密度簇批在窄子窗下被中途掐断导致 0 种子或 usage_complete=False
+                # 首波 Seed 在绝不越过 trace_deadline（不侵占 Audit 窗口）的前提下，给予充足在途超时（最高 95s），
+                # 同时严格在 trace_deadline 之前保留至少 max(trace_headroom + 6s, non_audit * 0.35) 给 Trace 阶段，
+                # 彻底消除紧张窗口下 Seed 吃干非审计时间导致 Trace 0 步跳过的缺陷。
                 non_audit = max(0.0, g.trace_deadline - g.workflow_start)
-                return min(g.trace_deadline, max(g.seed_deadline, g.workflow_start + min(48.0, non_audit * 0.75)))
+                trace_reserve = min(
+                    non_audit * 0.45,
+                    max(g.trace_headroom_seconds + 6.0, non_audit * 0.35),
+                )
+                max_first_wave = max(g.seed_deadline - g.workflow_start, non_audit - trace_reserve)
+                cap_first_wave = min(95.0, max_first_wave)
+                return min(
+                    g.trace_deadline,
+                    max(g.seed_deadline, g.workflow_start + cap_first_wave),
+                )
             return g.seed_deadline
         return g.feedback_deadline
 
@@ -1521,6 +1531,22 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             if tagged_steps:
                 effective_attack_steps = tagged_steps
 
+        audit_out = dict(state.get("audit_agent_output") or {})
+        audit_stop_upper = str(audit_out.get("stop_reason") or "").upper()
+        audit_degraded = (
+            bool(audit_out.get("skipped_model", False))
+            or audit_stop_upper.startswith("AUDIT_MODEL_ERROR")
+            or (
+                rt.last_audit_record is not None
+                and (
+                    rt.last_audit_record.skipped_model
+                    or str(rt.last_audit_record.stop_reason or "")
+                    .upper()
+                    .startswith("AUDIT_MODEL_ERROR")
+                )
+            )
+        )
+
         exporter = StorylineExporter(
             rt.repo,
             rt.run_store,
@@ -1534,6 +1560,7 @@ def make_nodes(rt: WorkflowRuntime) -> dict[str, Any]:
             audit_status=str(state.get("audit_status") or report.status),
             stop_reason=stop_reason,
             persist_selected=True,
+            allow_degraded_seed_fallback=audit_degraded,
         )
 
         attack_graph_path = rt.run_store.db_path.parent / "attack_graph.json"

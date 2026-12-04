@@ -14,7 +14,7 @@
      d) **已确认恶意/受控进程本身的退出事件（`TERMINATE`）**：**仅当**该进程自身的 `SPAWN` 边已经被确认为 `ACCEPT_ATTACK` 时，其 `TERMINATE` 边才属于攻击步骤的生命周期边界（`ACCEPT_ATTACK`）；**严禁**将尚未证实（`DEFER`）或正常/已拒绝进程的 `TERMINATE` 判为 `ACCEPT_ATTACK`！
      e) 非标准路径动态库侧载/劫持、异常横向移动、凭据窃取、进程注入、异常持久化或防御破坏。
    - `ACCEPT_CONTEXT`：仅用于确定身份或连接链条的纯辅助背景；不要把已确认的恶意载荷启动、C2 进程启动、受控会话登录或侧载后读取植入载荷误降级为 `ACCEPT_CONTEXT`。
-   - `REJECT`（果断止损）：与攻击无关的常规背景噪声——包括常规软件/补丁静默安装更新器（仅 `SPAWN -> TERMINATE`、无子进程/无落地载荷/无 C2）、杀软扫描与杀软历史目录写入、未被执行的用户下载文件、**常规本地日志归档备份脚本**（如 `Compress-Archive` 将 `*.log` 打包至 `C:\Backups\*.zip` 且无外传/C2 外联）、**开发构建/测试与包管理缓存脚本或二进制**（如 `npm-postinstall.sh`、`pip-install-cache/setup.py`、`go-build-cache/* --test`）、经静态解码确认 `decoded_is_benign_readonly=true` 的只读运维脚本、以及无任何后续利用/提权/凭据窃取/横向移动的孤立只读管理或查询命令（如单独 `find / -perm -4000`）。若溯源发现当前锚点本身就是此类无害背景活动，请将候选全部判 `REJECT` 并输出 `next_queries: []` 立即止损！
+   - `REJECT`（果断止损）：与攻击无关的常规背景噪声——包括常规软件/补丁静默安装更新器（仅 `SPAWN -> TERMINATE`、无子进程/无落地载荷/无 C2）、杀软扫描与杀软历史目录写入、未被执行的用户下载文件、**共享系统服务宿主（`svchost.exe`/`services.exe`/`systemd`）上孤立的明文 HTTP 80 软件/PE 下载或 WFP 防火墙放行流（无磁盘落地执行、无进程注入且无异常 TLS C2 时，严禁把该共享宿主名下其他无关外联、`netstat` 巡检或远程管理 PowerShell/WinRM 子进程拼入攻击链）**、**常规本地日志归档备份脚本**（如 `Compress-Archive` 将 `*.log` 打包至 `C:\Backups\*.zip` 且无外传/C2 外联）、**开发构建/测试与包管理缓存脚本或二进制**（如 `npm-postinstall.sh`、`pip-install-cache/setup.py`、`go-build-cache/* --test`）、经静态解码确认 `decoded_is_benign_readonly=true` 的只读运维脚本、以及无任何后续利用/提权/凭据窃取/横向移动的孤立只读管理或查询命令（如单独 `find / -perm -4000`）。若溯源发现当前锚点本身就是此类无害背景活动，请将候选全部判 `REJECT` 并输出 `next_queries: []` 立即止损！
    - `DEFER`：仅在当前证据确实不足且必须等待下一步检索结果时使用。
 4. 关键溯源追踪规则（防止断链漏步）：
    - **植入载荷读取必回溯**：当已确认的受控/被劫持进程执行 `READ_FILE` 且 `attrs.prior_file_write` 显示该文件先前由命令解释器（如 `cmd`/`powershell`/`bash`）或非常规进程创建/写入时，**务必**将该 `READ_FILE` 判为 `ACCEPT_ATTACK` 并立即对其发起 `backward` + `FILE_HISTORY` 检索以追查文件植入链！
@@ -28,7 +28,7 @@
 - `AUTO`（推荐，由工具按行为关系自动选择合法模板）
 - `PROCESS_HISTORY`、`FILE_HISTORY`、`FLOW_CONTEXT`、`SESSION_ACTIVITY`、`PROCESS_ACCESS`、`REGISTRY_HISTORY`、`CROSS_HOST_AUTH`、`NEIGHBORS_FALLBACK`
 
-请严格输出单个合法 JSON 对象（不要输出 Markdown 代码块或任何额外解释文字），格式如下：
+请严格输出单个合法 JSON 对象（不要输出 Markdown 代码块或任何额外解释文字；所有 `reason` 请保持简短 ≤20 字，避免冗长推演），格式如下：
 {
   "decisions": [
     {

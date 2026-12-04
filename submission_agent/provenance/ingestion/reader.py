@@ -34,17 +34,42 @@ _SYSTEM_TEXT_TAGS = frozenset(
 # 注册默认 Windows Event 命名空间，避免 ET.tostring 输出 ns0: 前缀
 ET.register_namespace("", WINDOWS_EVENT_NS)
 
+_ZEEK_SENSOR_SOURCES: dict[str, str] = {
+    "conn": "ZEEK_CONN",
+    "dns": "ZEEK_DNS",
+    "http": "ZEEK_HTTP",
+    "ssl": "ZEEK_SSL",
+    "files": "ZEEK_FILES",
+    "x509": "ZEEK_X509",
+    "ocsp": "ZEEK_OCSP",
+    "pe": "ZEEK_PE",
+    "dhcp": "ZEEK_DHCP",
+    "smtp": "ZEEK_SMTP",
+    # B 榜常见扩展 Zeek 传感器
+    "kerberos": "ZEEK_KERBEROS",
+    "ntlm": "ZEEK_NTLM",
+    "smb_files": "ZEEK_SMB_FILES",
+    "smb_mapping": "ZEEK_SMB_MAPPING",
+    "rdp": "ZEEK_RDP",
+    "ssh": "ZEEK_SSH",
+    "dce_rpc": "ZEEK_DCE_RPC",
+    "ftp": "ZEEK_FTP",
+    "notice": "ZEEK_NOTICE",
+    "weird": "ZEEK_WEIRD",
+    "tunnel": "ZEEK_TUNNEL",
+    "mysql": "ZEEK_MYSQL",
+    "irc": "ZEEK_IRC",
+    "dpd": "ZEEK_DPD",
+    "software": "ZEEK_SOFTWARE",
+    "sip": "ZEEK_SIP",
+    "snmp": "ZEEK_SNMP",
+    "radius": "ZEEK_RADIUS",
+}
+
 ZEEK_FILE_SOURCES: dict[str, str] = {
-    "conn.json": "ZEEK_CONN",
-    "dns.json": "ZEEK_DNS",
-    "http.json": "ZEEK_HTTP",
-    "ssl.json": "ZEEK_SSL",
-    "files.json": "ZEEK_FILES",
-    "x509.json": "ZEEK_X509",
-    "ocsp.json": "ZEEK_OCSP",
-    "pe.json": "ZEEK_PE",
-    "dhcp.json": "ZEEK_DHCP",
-    "smtp.json": "ZEEK_SMTP",
+    f"{sensor}{ext}": src
+    for sensor, src in _ZEEK_SENSOR_SOURCES.items()
+    for ext in (".json", ".jsonl", ".ndjson", ".log")
 }
 
 
@@ -72,12 +97,20 @@ class RawRecord:
 
 def infer_source(filepath: str) -> str:
     """根据规范化 POSIX 路径推断日志来源类型。"""
-    name = Path(filepath).name.lower()
-    if name == "ecar.json":
+    p = Path(filepath)
+    name = p.name.lower()
+    parts_low = tuple(part.lower() for part in p.parts)
+    if name == "ecar.json" or (
+        ("ecar" in name) and (name.endswith(".json") or name.endswith(".jsonl") or name.endswith(".ndjson"))
+    ):
         return "ECAR"
     if name in ZEEK_FILE_SOURCES:
         return ZEEK_FILE_SOURCES[name]
-    if name.endswith(".json"):
+    if name.endswith(".json") or name.endswith(".jsonl") or name.endswith(".ndjson"):
+        if name == "eve.json" or "suricata" in parts_low or "suricata" in name:
+            return "SURICATA"
+        if name == "alerts.json" or "wazuh" in parts_low or "wazuh" in name:
+            return "WAZUH"
         return "JSONL"
     if name.endswith(".xml"):
         if "sysmon" in name:
@@ -85,24 +118,56 @@ def infer_source(filepath: str) -> str:
         if "security" in name:
             return "WINDOWS_SECURITY"
         return "WINDOWS_XML"
-    if name.endswith(".bash_history"):
+    if (
+        name == ".bash_history"
+        or name == "bash_history"
+        or name.endswith(".bash_history")
+        or name.endswith("_bash_history")
+    ):
         return "BASH_HISTORY"
-    if "syslog" in name:
+    if "suricata" in parts_low or name == "fast.log":
+        return "SURICATA"
+    if "squid" in parts_low:
+        return "SQUID"
+    if name == "audit.log" or "audit" in parts_low or "auditd" in parts_low:
+        return "AUDITD"
+    if "syslog" in name or name in {
+        "auth.log",
+        "messages",
+        "secure",
+        "cron.log",
+        "kern.log",
+        "daemon.log",
+        "mail.log",
+    }:
         return "SYSLOG"
-    if "web_access" in name:
+    if "web_access" in name or "access.log" in name or name in {
+        "nginx_access.log",
+        "apache_access.log",
+        "httpd_access.log",
+    } or (name.startswith("u_ex") and name.endswith(".log")):
         return "WEB_ACCESS"
     return "TEXT_LOG"
 
 
 def infer_format(filepath: str) -> str:
-    """根据文件后缀推断四类逻辑编号格式。"""
-    suffix = Path(filepath).suffix.lower()
-    if suffix == ".json":
+    """根据文件后缀或文件名推断四类逻辑编号格式。"""
+    p = Path(filepath)
+    name = p.name.lower()
+    suffix = p.suffix.lower()
+    if suffix in {".json", ".jsonl", ".ndjson"}:
         return "jsonl"
     if suffix == ".xml":
         return "xml"
-    if suffix == ".bash_history":
+    if (
+        name == ".bash_history"
+        or name == "bash_history"
+        or suffix == ".bash_history"
+        or name.endswith("_bash_history")
+    ):
         return "bash_history"
+    if name in ZEEK_FILE_SOURCES and suffix == ".log":
+        return "zeek_log"
     return "text_line"
 
 
@@ -236,8 +301,103 @@ def extract_xml_event_fields(elem: ET.Element) -> tuple[dict[str, Any], dict[str
                         event_data[name] = [existing, val]
                 else:
                     event_data[name] = val
+        elif cname == "UserData":
+            for node in child.iter():
+                if node is child or len(node) > 0:
+                    continue
+                val = (node.text or "").strip()
+                if not val:
+                    continue
+                name = _local_tag(node.tag)
+                if name in event_data:
+                    existing = event_data[name]
+                    if isinstance(existing, list):
+                        existing.append(val)
+                    else:
+                        event_data[name] = [existing, val]
+                else:
+                    event_data[name] = val
 
     return system_info, event_data
+
+
+_EVENT_BLOCK_RE = re.compile(r"<Event\b.*?</Event>", re.DOTALL)
+_EVENT_ID_TAG_RE = re.compile(r"<EventID\b[^>]*>\s*(\d+)\s*</EventID>")
+_SYS_TIME_ATTR_RE = re.compile(r"\bSystemTime\s*=\s*['\"]([^'\"]+)['\"]")
+_COMPUTER_TAG_RE = re.compile(r"<Computer\b[^>]*>([^<]*)</Computer>")
+_CHANNEL_TAG_RE = re.compile(r"<Channel\b[^>]*>([^<]*)</Channel>")
+_PROVIDER_NAME_RE = re.compile(r"<Provider\b[^>]*?\bName\s*=\s*['\"]([^'\"]+)['\"]")
+_DATA_TAG_RE = re.compile(r"<Data\b[^>]*?\bName\s*=\s*(['\"])([^'\"]+)\1[^>]*>([^<]*)</Data\s*>")
+_USERDATA_BLOCK_RE = re.compile(r"<UserData\b[^>]*>(.*?)</UserData\s*>", re.DOTALL)
+_XML_LEAF_TAG_RE = re.compile(r"<([A-Za-z_][\w.:-]*)\b[^>]*>([^<]+)</\1\s*>")
+
+
+def _extract_xml_fields_regex(raw_xml: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """当 expat/ET 解析失败时，按官方正则切块语义提取核心 System、EventData 与 UserData 字段。"""
+    from html import unescape
+
+    sys_info: dict[str, Any] = {}
+    ed: dict[str, Any] = {}
+    if m := _EVENT_ID_TAG_RE.search(raw_xml):
+        sys_info["EventID"] = m.group(1).strip()
+    if m := _SYS_TIME_ATTR_RE.search(raw_xml):
+        sys_info["system_time"] = unescape(m.group(1).strip())
+    if m := _COMPUTER_TAG_RE.search(raw_xml):
+        sys_info["Computer"] = unescape(m.group(1).strip())
+    if m := _CHANNEL_TAG_RE.search(raw_xml):
+        sys_info["Channel"] = unescape(m.group(1).strip())
+    if m := _PROVIDER_NAME_RE.search(raw_xml):
+        sys_info["provider_name"] = unescape(m.group(1).strip())
+    for m in _DATA_TAG_RE.finditer(raw_xml):
+        name = m.group(2)
+        val = unescape(m.group(3))
+        if name in ed:
+            existing = ed[name]
+            if isinstance(existing, list):
+                existing.append(val)
+            else:
+                ed[name] = [existing, val]
+        else:
+            ed[name] = val
+    if not ed and "<UserData" in raw_xml:
+        ud_m = _USERDATA_BLOCK_RE.search(raw_xml)
+        if ud_m:
+            for lm in _XML_LEAF_TAG_RE.finditer(ud_m.group(1)):
+                key = lm.group(1).rsplit(":", 1)[-1]
+                val = unescape(lm.group(2).strip())
+                if val:
+                    ed[key] = val
+    return sys_info, ed
+
+
+def _iter_xml_events_regex_fallback(
+    disk_path: Path,
+    filepath: str,
+    source: str,
+    pos_map: dict[int, tuple[str, ...]],
+    *,
+    extract_fields: bool,
+    start_after_index: int = 0,
+) -> Iterator[tuple[RawRecord, tuple[dict[str, Any], dict[str, Any]] | None]]:
+    """容错正则切块回退：对齐官方 re.finditer('<Event\\b.*?</Event>') 语义，兼容缺根标签或非法字符的 XML。"""
+    text = disk_path.read_text(encoding="utf-8", errors="replace")
+    for idx, match in enumerate(_EVENT_BLOCK_RE.finditer(text), start=1):
+        if idx <= start_after_index:
+            continue
+        raw_xml = match.group(0)
+        fields = _extract_xml_fields_regex(raw_xml) if extract_fields else None
+        yield (
+            RawRecord(
+                filepath=filepath,
+                record_index=idx,
+                physical_ids=pos_map.get(idx, ()),
+                source=source,
+                raw_text=raw_xml,
+                parse_status="OK",
+                parse_error=None,
+            ),
+            fields,
+        )
 
 
 def _iter_xml_events_et_fallback(
@@ -247,6 +407,7 @@ def _iter_xml_events_et_fallback(
     pos_map: dict[int, tuple[str, ...]],
     *,
     extract_fields: bool,
+    strict_xml: bool = True,
 ) -> Iterator[tuple[RawRecord, tuple[dict[str, Any], dict[str, Any]] | None]]:
     """ElementTree.iterparse 单遍回退（支持 UTF-16/UTF-32 或父级前缀命名空间），仍消除 ET.fromstring 二次解析。"""
     record_index = 0
@@ -291,6 +452,16 @@ def _iter_xml_events_et_fallback(
                 elif is_event:
                     event_depth -= 1
     except ET.ParseError as exc:
+        if not strict_xml:
+            yield from _iter_xml_events_regex_fallback(
+                disk_path,
+                filepath,
+                source,
+                pos_map,
+                extract_fields=extract_fields,
+                start_after_index=record_index,
+            )
+            return
         raise StreamReadError(
             filepath=filepath,
             message=f"XML 解析中断（后续记录边界不确定）: {exc}",
@@ -313,6 +484,7 @@ def _iter_xml_events_streaming(
     pos_map: dict[int, tuple[str, ...]],
     *,
     extract_fields: bool,
+    strict_xml: bool = True,
 ) -> Iterator[tuple[RawRecord, tuple[dict[str, Any], dict[str, Any]] | None]]:
     """基于 expat 滚动缓冲的 Windows XML 单遍流式读取：同步切片精确原文并直接提取业务字段。"""
     record_index = 0
@@ -324,9 +496,10 @@ def _iter_xml_events_streaming(
     event_depth = 0
     rel_depth = 0
     ev_start = 0
-    section = 0  # 0=none, 1=System, 2=EventData
-    capture_kind = 0  # 0=none, 1=system text tag, 2=EventData/Data
+    section = 0  # 0=none, 1=System, 2=EventData, 3=UserData
+    capture_kind = 0  # 0=none, 1=system text tag, 2=EventData/Data, 3=UserData leaf
     capture_key = ""
+    capture_depth = 0
     text_chunks: list[str] = []
     sys_info: dict[str, Any] = {}
     ed: dict[str, Any] = {}
@@ -349,7 +522,7 @@ def _iter_xml_events_streaming(
             raise _FallbackToElementTree()
 
     def on_start(name: str, attrs: dict[str, str]) -> None:
-        nonlocal event_depth, rel_depth, ev_start, section, capture_kind, capture_key, sys_info, ed
+        nonlocal event_depth, rel_depth, ev_start, section, capture_kind, capture_key, capture_depth, sys_info, ed
         local = name.rsplit("}", 1)[1] if "}" in name else name
         if event_depth == 0:
             if local == "Event":
@@ -362,13 +535,23 @@ def _iter_xml_events_streaming(
                     section = 0
                     capture_kind = 0
                     capture_key = ""
+                    capture_depth = 0
                     text_chunks.clear()
             return
 
         if local == "Event":
             event_depth += 1
         rel_depth += 1
-        if not extract_fields or event_depth != 1:
+        if not extract_fields:
+            return
+        if section == 3 and rel_depth >= 2:
+            # 进入 UserData 任意子元素：父元素不再是叶子节点，重置捕获焦点到当前最深元素
+            capture_kind = 3
+            capture_key = local
+            capture_depth = rel_depth
+            text_chunks.clear()
+            return
+        if event_depth != 1:
             return
 
         if rel_depth == 1:
@@ -376,6 +559,8 @@ def _iter_xml_events_streaming(
                 section = 1
             elif local == "EventData":
                 section = 2
+            elif local == "UserData":
+                section = 3
         elif rel_depth == 2:
             if section == 1:
                 if local == "Provider":
@@ -398,11 +583,13 @@ def _iter_xml_events_streaming(
                 text_chunks.clear()
 
     def on_char(data: str) -> None:
-        if capture_kind != 0 and rel_depth == 2:
+        if capture_kind in (1, 2) and rel_depth == 2:
+            text_chunks.append(data)
+        elif capture_kind == 3 and rel_depth == capture_depth:
             text_chunks.append(data)
 
     def on_end(name: str) -> None:
-        nonlocal event_depth, rel_depth, section, capture_kind, last_event_end_abs
+        nonlocal event_depth, rel_depth, section, capture_kind, capture_depth, last_event_end_abs
         if event_depth == 0:
             return
 
@@ -422,39 +609,57 @@ def _iter_xml_events_streaming(
             event_depth = 0
             section = 0
             capture_kind = 0
+            capture_depth = 0
             return
 
-        if extract_fields and event_depth == 1:
-            if rel_depth == 2:
-                if capture_kind == 1:
-                    if not text_chunks:
-                        val = ""
-                    elif len(text_chunks) == 1:
-                        val = text_chunks[0].strip()
-                    else:
-                        val = "".join(text_chunks).strip()
-                    sys_info[capture_key] = val
-                    capture_kind = 0
-                elif capture_kind == 2:
-                    if not text_chunks:
-                        val = ""
-                    elif len(text_chunks) == 1:
-                        val = text_chunks[0]
-                    else:
-                        val = "".join(text_chunks)
-                    if not capture_key:
-                        ed.setdefault("_unnamed", []).append(val)
-                    elif capture_key in ed:
-                        existing = ed[capture_key]
-                        if isinstance(existing, list):
-                            existing.append(val)
+        if extract_fields:
+            if section == 3 and rel_depth >= 2:
+                if capture_kind == 3 and rel_depth == capture_depth:
+                    val = "".join(text_chunks).strip() if text_chunks else ""
+                    if val and capture_key:
+                        if capture_key in ed:
+                            existing = ed[capture_key]
+                            if isinstance(existing, list):
+                                existing.append(val)
+                            else:
+                                ed[capture_key] = [existing, val]
                         else:
-                            ed[capture_key] = [existing, val]
-                    else:
-                        ed[capture_key] = val
+                            ed[capture_key] = val
                     capture_kind = 0
-            elif rel_depth == 1:
-                section = 0
+                    capture_depth = 0
+            elif event_depth == 1:
+                if rel_depth == 2:
+                    if capture_kind == 1:
+                        if not text_chunks:
+                            val = ""
+                        elif len(text_chunks) == 1:
+                            val = text_chunks[0].strip()
+                        else:
+                            val = "".join(text_chunks).strip()
+                        sys_info[capture_key] = val
+                        capture_kind = 0
+                    elif capture_kind == 2:
+                        if not text_chunks:
+                            val = ""
+                        elif len(text_chunks) == 1:
+                            val = text_chunks[0]
+                        else:
+                            val = "".join(text_chunks)
+                        if not capture_key:
+                            ed.setdefault("_unnamed", []).append(val)
+                        elif capture_key in ed:
+                            existing = ed[capture_key]
+                            if isinstance(existing, list):
+                                existing.append(val)
+                            else:
+                                ed[capture_key] = [existing, val]
+                        else:
+                            ed[capture_key] = val
+                        capture_kind = 0
+                elif rel_depth == 1:
+                    section = 0
+                    capture_kind = 0
+                    capture_depth = 0
 
         rel_depth -= 1
         local = name.rsplit("}", 1)[1] if "}" in name else name
@@ -485,7 +690,7 @@ def _iter_xml_events_streaming(
                     try:
                         parser.Parse(chunk, is_final)
                     except expat.ExpatError as exc:
-                        # 先产出本块内损坏前已完整解析的 <Event>，再立即报错中止且不顺延编号
+                        # 先产出本块内损坏前已完整解析的 <Event>
                         for raw_xml, fields in pending:
                             record_index += 1
                             yield (
@@ -501,6 +706,16 @@ def _iter_xml_events_streaming(
                                 fields,
                             )
                         pending.clear()
+                        if not strict_xml:
+                            yield from _iter_xml_events_regex_fallback(
+                                disk_path,
+                                filepath,
+                                source,
+                                pos_map,
+                                extract_fields=extract_fields,
+                                start_after_index=record_index,
+                            )
+                            return
                         raise StreamReadError(
                             filepath=filepath,
                             message=f"XML 解析中断（后续记录边界不确定）: {exc}",
@@ -545,7 +760,12 @@ def _iter_xml_events_streaming(
 
     if fallback_needed:
         yield from _iter_xml_events_et_fallback(
-            disk_path, filepath, source, pos_map, extract_fields=extract_fields
+            disk_path,
+            filepath,
+            source,
+            pos_map,
+            extract_fields=extract_fields,
+            strict_xml=strict_xml,
         )
 
 
@@ -649,10 +869,162 @@ def _iter_bash_history_records(
             )
 
 
+def _iter_zeek_log_records_with_obj(
+    disk_path: Path,
+    filepath: str,
+    source: str,
+    pos_map: dict[int, tuple[str, ...]],
+) -> Iterator[tuple[RawRecord, dict[str, Any] | None]]:
+    """流式读取 Zeek `.log` 文件（同时兼容 Zeek JSONL 与原生 TSV `#fields` 格式），严格保持 1 基物理行号。"""
+    separator = "\t"
+    set_separator = ","
+    empty_field = "(empty)"
+    unset_field = "-"
+    fields: list[str] = []
+    types: list[str] = []
+
+    with disk_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for record_index, raw_line in enumerate(handle, start=1):
+            text = raw_line.rstrip("\r\n")
+            pids = pos_map.get(record_index, ())
+            stripped = text.strip()
+            if not stripped:
+                yield (
+                    RawRecord(
+                        filepath=filepath,
+                        record_index=record_index,
+                        physical_ids=pids,
+                        source=source,
+                        raw_text=text,
+                        parse_status="OK",
+                        parse_error=None,
+                    ),
+                    {"_zeek_comment": True},
+                )
+                continue
+            if stripped.startswith("#"):
+                if stripped.startswith("#separator "):
+                    sep_raw = stripped[len("#separator ") :].strip()
+                    try:
+                        separator = bytes(sep_raw, "ascii").decode("unicode_escape")
+                    except Exception:
+                        separator = "\t"
+                elif stripped.startswith("#set_separator"):
+                    parts = text.split(separator)
+                    if len(parts) >= 2:
+                        set_separator = parts[1]
+                elif stripped.startswith("#empty_field"):
+                    parts = text.split(separator)
+                    if len(parts) >= 2:
+                        empty_field = parts[1]
+                elif stripped.startswith("#unset_field"):
+                    parts = text.split(separator)
+                    if len(parts) >= 2:
+                        unset_field = parts[1]
+                elif stripped.startswith("#fields"):
+                    parts = text.split(separator)
+                    if len(parts) >= 2:
+                        fields = parts[1:]
+                elif stripped.startswith("#types"):
+                    parts = text.split(separator)
+                    if len(parts) >= 2:
+                        types = parts[1:]
+                yield (
+                    RawRecord(
+                        filepath=filepath,
+                        record_index=record_index,
+                        physical_ids=pids,
+                        source=source,
+                        raw_text=text,
+                        parse_status="OK",
+                        parse_error=None,
+                    ),
+                    {"_zeek_comment": True},
+                )
+                continue
+
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, dict):
+                        yield (
+                            RawRecord(
+                                filepath=filepath,
+                                record_index=record_index,
+                                physical_ids=pids,
+                                source=source,
+                                raw_text=text,
+                                parse_status="OK",
+                                parse_error=None,
+                            ),
+                            parsed,
+                        )
+                        continue
+                except json.JSONDecodeError:
+                    pass
+
+            if fields:
+                cols = text.split(separator)
+                obj: dict[str, Any] = {}
+                for i, fname in enumerate(fields):
+                    if i >= len(cols):
+                        break
+                    raw_val = cols[i]
+                    if raw_val == unset_field:
+                        continue
+                    if raw_val == empty_field:
+                        obj[fname] = ""
+                        continue
+                    ftype = types[i] if i < len(types) else ""
+                    if ftype.startswith(("vector[", "set[")):
+                        obj[fname] = [x for x in raw_val.split(set_separator) if x and x != unset_field]
+                    elif ftype in {"bool"}:
+                        obj[fname] = raw_val.upper() in {"T", "TRUE", "1"}
+                    elif ftype in {"count", "int", "port"}:
+                        try:
+                            obj[fname] = int(raw_val)
+                        except ValueError:
+                            obj[fname] = raw_val
+                    elif ftype in {"time", "interval", "double"}:
+                        try:
+                            obj[fname] = float(raw_val)
+                        except ValueError:
+                            obj[fname] = raw_val
+                    else:
+                        obj[fname] = raw_val
+                yield (
+                    RawRecord(
+                        filepath=filepath,
+                        record_index=record_index,
+                        physical_ids=pids,
+                        source=source,
+                        raw_text=text,
+                        parse_status="OK",
+                        parse_error=None,
+                    ),
+                    obj,
+                )
+            else:
+                yield (
+                    RawRecord(
+                        filepath=filepath,
+                        record_index=record_index,
+                        physical_ids=pids,
+                        source=source,
+                        raw_text=text,
+                        parse_status="ERROR",
+                        parse_error="zeek log line without JSON or #fields header",
+                    ),
+                    None,
+                )
+
+
 def iter_records_with_parsed(
     filepath: str,
     disk_path: Path,
     pos_map: dict[int, tuple[str, ...]],
+    *,
+    strict_xml: bool = True,
 ) -> Iterator[tuple[RawRecord, Any]]:
     """单遍流式读取单个文件，同步返回预解析载荷（JSON dict 或 XML (sys_info, event_data)）以消除二次解析。"""
     if not disk_path.is_file():
@@ -663,9 +1035,16 @@ def iter_records_with_parsed(
 
     if fmt == "jsonl":
         yield from _iter_jsonl_records_with_obj(disk_path, filepath, source, pos_map)
+    elif fmt == "zeek_log":
+        yield from _iter_zeek_log_records_with_obj(disk_path, filepath, source, pos_map)
     elif fmt == "xml":
         yield from _iter_xml_events_streaming(
-            disk_path, filepath, source, pos_map, extract_fields=True
+            disk_path,
+            filepath,
+            source,
+            pos_map,
+            extract_fields=True,
+            strict_xml=strict_xml,
         )
     elif fmt == "bash_history":
         for rec in _iter_bash_history_records(disk_path, filepath, source, pos_map):

@@ -10,6 +10,7 @@ import json
 import math
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -20,6 +21,71 @@ FIXED_MODEL_NAME = "glm-5.3-flash"
 HARD_COST_CAP_CNY = 20.0
 HARD_WALL_CAP_SECONDS = 3600.0
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "default.yaml"
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """比赛平台官方模型规格表（价格与思考控制严格对齐 README.md 第 10 节）。"""
+
+    canonical_name: str
+    wire_aliases: tuple[str, ...]
+    input_cny_per_million: float
+    output_cny_per_million: float
+    supports_no_thinking: bool
+    default_effort: str
+
+
+# 官方平台模型与本地网关常见厂商前缀映射（按精确别名大小写不敏感匹配 OPENAI_MODEL）
+MODEL_CATALOG: dict[str, ModelSpec] = {
+    "glm-5.3-flash": ModelSpec(
+        canonical_name="glm-5.3-flash",
+        wire_aliases=("glm-5.3-flash", "z-ai/glm-5.3-flash", "zai-org/glm-5.3-flash"),
+        input_cny_per_million=0.8,
+        output_cny_per_million=2.8,
+        supports_no_thinking=False,
+        default_effort="low",
+    ),
+    "glm-5.3": ModelSpec(
+        canonical_name="glm-5.3",
+        wire_aliases=("glm-5.3", "zai-org/glm-5.3", "z-ai/glm-5.3"),
+        input_cny_per_million=8.0,
+        output_cny_per_million=28.0,
+        supports_no_thinking=False,
+        default_effort="low",
+    ),
+    "deepseek-v4.1-flash": ModelSpec(
+        canonical_name="deepseek-v4.1-flash",
+        wire_aliases=("deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"),
+        input_cny_per_million=2.0,
+        output_cny_per_million=8.0,
+        supports_no_thinking=True,
+        default_effort="none",
+    ),
+    "deepseek-v4-pro": ModelSpec(
+        canonical_name="deepseek-v4-pro",
+        wire_aliases=("deepseek-v4-pro", "deepseek/deepseek-v4-pro"),
+        input_cny_per_million=9.0,
+        output_cny_per_million=27.0,
+        supports_no_thinking=False,
+        default_effort="low",
+    ),
+    "hy4": ModelSpec(
+        canonical_name="hy4",
+        wire_aliases=("hy4", "tencent/hy4"),
+        input_cny_per_million=6.0,
+        output_cny_per_million=18.0,
+        supports_no_thinking=False,
+        default_effort="low",
+    ),
+    "hy4-flash": ModelSpec(
+        canonical_name="hy4-flash",
+        wire_aliases=("hy4-flash", "tencent/hy4-flash"),
+        input_cny_per_million=0.5,
+        output_cny_per_million=2.0,
+        supports_no_thinking=False,
+        default_effort="low",
+    ),
+}
 
 
 class StorageConfig(BaseModel):
@@ -129,6 +195,10 @@ class BudgetConfig(BaseModel):
         default=3450.0, gt=0.0, le=HARD_WALL_CAP_SECONDS
     )
     second_pass_fraction: float = Field(default=0.15, ge=0.0, le=0.5)
+    parallel_scenarios: int = Field(default=1, ge=1, le=6)
+    ingest_concurrency: int = Field(default=1, ge=1, le=4)
+    cleanup_build_db: bool = Field(default=False)
+    max_scenario_wall_seconds: float = Field(default=720.0, ge=30.0, le=3600.0)
     max_model_calls_per_scenario: int = Field(default=40, ge=0)
     graph_recursion_limit: int = Field(default=1500, ge=10)
     # C2 子阶段时间护栏（设计文档 11.2 节 25%/50%/25%，强制预留 Audit 窗口与调用配额）
@@ -167,6 +237,11 @@ class ModelConfig(BaseModel):
     retries: int = Field(default=1, ge=0, le=5)
     backoff_base_seconds: float = Field(default=1.0, ge=0.0, le=30.0)
     backoff_max_seconds: float = Field(default=12.0, ge=0.0, le=60.0)
+    enable_tiered_routing: bool = True
+    min_viable_timeout_seconds: float = Field(default=12.0, ge=0.0, le=60.0)
+    flagship_audit_min_scenario_budget_cny: float = Field(default=0.25, ge=0.0, le=20.0)
+    flagship_min_global_budget_cny: float = Field(default=2.0, ge=0.0, le=20.0)
+    fast_stage_min_scenario_budget_cny: float = Field(default=0.18, ge=0.0, le=20.0)
 
 
 class AppConfig(BaseModel):
@@ -233,5 +308,13 @@ def load_config(
         effective_soft = min(effective_hard, round(effective_hard * soft_ratio, 6))
         cfg.budget.global_hard_wall_seconds = effective_hard
         cfg.budget.global_soft_wall_seconds = effective_soft
+
+    raw_parallel = (environ.get("PROVENANCE_PARALLEL_SCENARIOS") or "").strip()
+    if raw_parallel:
+        try:
+            par = int(raw_parallel)
+        except ValueError as exc:
+            raise ValueError(f"无效的 PROVENANCE_PARALLEL_SCENARIOS: {raw_parallel!r}") from exc
+        cfg.budget.parallel_scenarios = max(1, min(6, par))
 
     return cfg

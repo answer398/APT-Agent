@@ -246,7 +246,7 @@ def parse_ecar(
             pid=pid,
             image_path=props.get("image_path"),
         )
-        fpath = _path_info(props.get("file_path"))
+        fpath = _path_info(props.get("file_path") or props.get("module_path") or props.get("module"))
         object_hint = {"type": "FILE", "host_key": host_key}
         if fpath:
             object_hint.update({"path": fpath["raw"], "path_key": fpath["compare_key"]})
@@ -264,10 +264,19 @@ def parse_ecar(
             if val is not None and val != "":
                 base_attrs[dst_k] = val
 
-    elif key in {("FILE", "CREATE"), ("FILE", "WRITE"), ("FILE", "READ"), ("FILE", "DELETE")}:
+    elif key in {
+        ("FILE", "CREATE"),
+        ("FILE", "WRITE"),
+        ("FILE", "MODIFY"),
+        ("FILE", "RENAME"),
+        ("FILE", "READ"),
+        ("FILE", "DELETE"),
+    }:
         rel_map = {
             "CREATE": "CREATE_FILE",
             "WRITE": "WRITE_FILE",
+            "MODIFY": "WRITE_FILE",
+            "RENAME": "WRITE_FILE",
             "READ": "READ_FILE",
             "DELETE": "DELETE_FILE",
         }
@@ -282,7 +291,7 @@ def parse_ecar(
             )
         else:
             subject_hint = {"type": "HOST", "host_key": host_key}
-        fpath = _path_info(props.get("file_path"))
+        fpath = _path_info(props.get("file_path") or props.get("module_path") or props.get("module"))
         object_hint = {"type": "FILE", "host_key": host_key}
         if fpath:
             object_hint.update({"path": fpath["raw"], "path_key": fpath["compare_key"]})
@@ -292,7 +301,7 @@ def parse_ecar(
         if object_uuid:
             object_hint["ecar_object_id"] = object_uuid
 
-    elif key == ("REGISTRY", "MODIFY"):
+    elif ecar_obj == "REGISTRY" and ecar_action in {"MODIFY", "ADD", "EDIT", "CREATE", "DELETE", "REMOVE"}:
         relation = "MODIFY_REGISTRY"
         subject_hint = _process_hint(
             host_key=host_key,
@@ -301,8 +310,8 @@ def parse_ecar(
             image_path=props.get("image_path"),
             command_line=clean_str(props.get("command_line")),
         )
-        reg_key = clean_str(props.get("registry_key"))
-        reg_val = clean_str(props.get("registry_value"))
+        reg_key = clean_str(props.get("registry_key") or props.get("key"))
+        reg_val = clean_str(props.get("registry_value") or props.get("value"))
         object_hint = {
             "type": "REGISTRY",
             "host_key": host_key,
@@ -364,7 +373,7 @@ def parse_ecar(
         base_attrs["src_ip"] = normalize_ip(props.get("src_ip"))
         base_attrs["src_port"] = parse_port(props.get("src_port"))
 
-    elif key == ("FLOW", "CONNECT"):
+    elif ecar_obj == "FLOW" and ecar_action in {"CONNECT", "START", "OPEN", "MESSAGE"}:
         outcome = normalize_outcome(props.get("outcome"))
         # 连接成功未知时不得标为成功
         relation = "CONNECT" if outcome == "success" else "CONNECT_ATTEMPT"
@@ -408,6 +417,54 @@ def parse_ecar(
             }
         )
 
+    elif ecar_obj in {"SERVICE", "TASK", "SHELL", "COMMAND", "PIPE", "WMI", "USER_ACCOUNT", "ACCOUNT"}:
+        if ecar_obj == "SERVICE":
+            relation = "CREATE_SERVICE" if ecar_action in {"CREATE", "ADD", "INSTALL"} else "MODIFY_SERVICE"
+        elif ecar_obj == "TASK":
+            relation = "SCHEDULED_TASK"
+        elif ecar_obj in {"SHELL", "COMMAND"}:
+            relation = "EXEC_COMMAND_OBSERVED"
+        elif ecar_obj == "PIPE":
+            relation = "PIPE_EVENT"
+        elif ecar_obj == "WMI":
+            relation = "WMI_EVENT"
+        else:
+            relation = "ACCOUNT_CHANGE"
+        subject_hint = (
+            _process_hint(
+                host_key=host_key,
+                uuid=actor_uuid,
+                pid=pid,
+                image_path=props.get("image_path"),
+                command_line=clean_str(props.get("command_line")),
+            )
+            if (actor_uuid or pid is not None)
+            else {"type": "HOST", "host_key": host_key}
+        )
+        object_hint = {
+            "type": "EVENT",
+            "host_key": host_key,
+            "event_kind": relation,
+            "ecar_object": ecar_obj,
+            "ecar_action": ecar_action,
+            "ecar_object_id": object_uuid,
+        }
+        for k in (
+            "command_line",
+            "image_path",
+            "file_path",
+            "service_name",
+            "task_name",
+            "pipe_name",
+            "consumer",
+            "query",
+            "name",
+            "target_user",
+        ):
+            v = clean_str(props.get(k))
+            if v:
+                base_attrs[k] = v
+
     else:
         relation = "OBSERVED_EVENT"
         parse_status = "PARTIAL"
@@ -424,6 +481,11 @@ def parse_ecar(
             "ecar_action": ecar_action,
             "ecar_object_id": object_uuid,
         }
+        # 提升未知组合核心字段，防止 builder 剔除 properties 时丢失原始业务信息
+        for k in ("command_line", "file_path", "image_path", "src_ip", "dst_ip", "registry_key", "service_name", "task_name"):
+            v = clean_str(props.get(k))
+            if v:
+                base_attrs[k] = v
 
     return [
         ObservationCandidate(

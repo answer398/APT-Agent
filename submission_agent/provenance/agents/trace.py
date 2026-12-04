@@ -751,6 +751,7 @@ class TraceAgent:
             schema=MergeBatchOutput,
             scenario_deadline=scenario_deadline,
             scenario_cost_cap=scenario_cost_cap,
+            stage="trace",
         )
         summary.model_calls += int(res.usage.api_calls)
         self._accumulate_usage(summary, res)
@@ -907,6 +908,7 @@ class TraceAgent:
                 schema=TraceStepOutput,
                 scenario_deadline=scenario_deadline,
                 scenario_cost_cap=scenario_cost_cap,
+                stage="trace",
             )
             work_res.model_calls += int(res.usage.api_calls)
             if res.usage.prompt_tokens is not None:

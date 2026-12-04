@@ -65,11 +65,16 @@ def parse_ecar_timestamp_ms(val: Any) -> tuple[int | None, int | None]:
 
 
 def parse_zeek_ts(val: Any) -> tuple[int | None, int | None]:
-    """Zeek 浮点秒时间戳用 Decimal 精确转 UTC 微秒，精度 1us。"""
+    """Zeek 浮点秒或 ISO-8601 时间戳转 UTC 微秒，精度 1us。"""
     if val is None or isinstance(val, bool):
         return None, None
+    s = str(val).strip()
+    if not s:
+        return None, None
+    if "T" in s or ("-" in s and ":" in s):
+        return parse_iso_timestamp(s)
     try:
-        dec = Decimal(str(val).strip())
+        dec = Decimal(s)
     except (InvalidOperation, ValueError):
         return None, None
     if not dec.is_finite() or dec <= 0:
@@ -79,11 +84,16 @@ def parse_zeek_ts(val: Any) -> tuple[int | None, int | None]:
 
 
 def parse_unix_seconds(val: Any) -> tuple[int | None, int | None]:
-    """Unix 秒级时间戳（如 Bash History）转 UTC 微秒，精度 1_000_000us。"""
+    """Unix 秒级（含浮点毫秒/微秒，如 auditd / squid / Bash History）时间戳转 UTC 微秒。"""
     if val is None or isinstance(val, bool):
         return None, None
+    s = str(val).strip()
+    if not s:
+        return None, None
+    if "." in s:
+        return parse_zeek_ts(s)
     try:
-        sec = int(str(val).strip())
+        sec = int(s)
     except (TypeError, ValueError):
         return None, None
     if sec <= 0:

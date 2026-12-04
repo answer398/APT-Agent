@@ -152,6 +152,8 @@ def _run_multi_scenario(
     analyzer: ScenarioAnalyzer = default_analyze_scenario,
 ) -> int:
     answer_root.mkdir(parents=True, exist_ok=True)
+    # 清除可能遗留的旧完成标记，避免评测平台误判本轮提前结束。
+    (answer_root / "done.txt").unlink(missing_ok=True)
     cfg = load_config(path=config_path)
     run_id = uuid.uuid4().hex[:12]
     resolved_work_root = work_root or _default_work_root(run_id)

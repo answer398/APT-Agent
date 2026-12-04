@@ -253,6 +253,299 @@ def parse_windows_xml_fields(
             warnings=warnings,
         )
 
+    return _build_other_windows_channel_candidates(
+        source=source,
+        channel=channel,
+        event_id=event_id,
+        ed=ed,
+        host_key=host_key,
+        native_key=native_key,
+        obs_us=obs_us,
+        start_us=start_us,
+        precision_us=precision_us,
+        context=context,
+        base_attrs=base_attrs,
+        pids=pids,
+        warnings=warnings,
+    )
+
+
+def _build_other_windows_channel_candidates(
+    *,
+    source: str,
+    channel: str,
+    event_id: int | None,
+    ed: dict[str, Any],
+    host_key: str | None,
+    native_key: str | None,
+    obs_us: int | None,
+    start_us: int | None,
+    precision_us: int | None,
+    context: dict[str, Any],
+    base_attrs: dict[str, Any],
+    pids: list[str],
+    warnings: list[str],
+) -> list[ObservationCandidate]:
+    """解析非 Sysmon/Security 的 Windows 事件通道（System/PowerShell/TaskScheduler/RDP/Defender/WMI 及通用通道）。"""
+    ch_low = channel.lower()
+    attrs = {**base_attrs, "event_id": event_id, "channel": channel or None}
+
+    # 1. PowerShell Operational / Windows PowerShell（4104 ScriptBlock, 4103 Module, 400/800 Engine）
+    if "powershell" in ch_low or event_id in {4104, 4103}:
+        script_txt = clean_str(
+            _get_ci(ed, "ScriptBlockText", "Payload", "HostApplication", "ContextInfo", "CommandLine")
+        )
+        script_path = clean_str(_get_ci(ed, "Path", "ScriptName"))
+        if script_txt:
+            attrs["command_line"] = script_txt[:1200]
+        if script_path:
+            attrs["file_path"] = script_path
+        attrs["script_block_id"] = clean_str(_get_ci(ed, "ScriptBlockId"))
+        attrs = {k: v for k, v in attrs.items() if v is not None}
+        return [
+            ObservationCandidate(
+                source="WINDOWS_POWERSHELL",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="EXEC_COMMAND_OBSERVED",
+                host_key=host_key,
+                subject_hint={"type": "HOST", "host_key": host_key},
+                object_hint={"type": "EVENT", "event_kind": "POWERSHELL_SCRIPT", "host_key": host_key},
+                context=context,
+                attributes=attrs,
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # 2. Windows System 通道（7045 新建服务 / 7040 服务启动方式修改 / 104 清除事件日志 / 7036 服务启停）
+    if ch_low == "system" or event_id in {7045, 7040, 104}:
+        if event_id == 7045:
+            svc_name = clean_str(_get_ci(ed, "ServiceName"))
+            img_path = clean_str(_get_ci(ed, "ImagePath", "ServiceFileName"))
+            svc_type = clean_str(_get_ci(ed, "ServiceType"))
+            start_type = clean_str(_get_ci(ed, "StartType"))
+            acct = clean_str(_get_ci(ed, "AccountName"))
+            attrs.update(
+                {
+                    "service_name": svc_name,
+                    "image_path": img_path,
+                    "command_line": img_path,
+                    "service_type": svc_type,
+                    "start_type": start_type,
+                    "account_name": acct,
+                }
+            )
+            attrs = {k: v for k, v in attrs.items() if v is not None}
+            return [
+                ObservationCandidate(
+                    source="WINDOWS_SYSTEM",
+                    native_key=native_key,
+                    observed_us=obs_us,
+                    start_us=start_us,
+                    precision_us=precision_us,
+                    relation="CREATE_SERVICE",
+                    host_key=host_key,
+                    subject_hint={"type": "USER", "username": acct, "host_key": host_key}
+                    if acct
+                    else {"type": "HOST", "host_key": host_key},
+                    object_hint={
+                        "type": "FILE" if img_path else "EVENT",
+                        "path": img_path,
+                        "event_kind": "CREATE_SERVICE",
+                        "host_key": host_key,
+                    },
+                    context=context,
+                    attributes=attrs,
+                    outcome="success",
+                    physical_ids=pids,
+                    warnings=warnings,
+                )
+            ]
+        if event_id == 7040:
+            svc_name = clean_str(_get_ci(ed, "param1", "ServiceName"))
+            attrs.update(
+                {
+                    "service_name": svc_name,
+                    "from_state": clean_str(_get_ci(ed, "param2")),
+                    "to_state": clean_str(_get_ci(ed, "param3")),
+                }
+            )
+            attrs = {k: v for k, v in attrs.items() if v is not None}
+            return [
+                ObservationCandidate(
+                    source="WINDOWS_SYSTEM",
+                    native_key=native_key,
+                    observed_us=obs_us,
+                    start_us=start_us,
+                    precision_us=precision_us,
+                    relation="MODIFY_SERVICE",
+                    host_key=host_key,
+                    subject_hint={"type": "HOST", "host_key": host_key},
+                    object_hint={"type": "EVENT", "event_kind": "MODIFY_SERVICE", "host_key": host_key},
+                    context=context,
+                    attributes=attrs,
+                    outcome="success",
+                    physical_ids=pids,
+                    warnings=warnings,
+                )
+            ]
+        if event_id == 104:
+            acct = clean_str(_get_ci(ed, "SubjectUserName", "User"))
+            log_chan = clean_str(_get_ci(ed, "Channel"))
+            attrs.update({"username": acct, "cleared_channel": log_chan})
+            attrs = {k: v for k, v in attrs.items() if v is not None}
+            return [
+                ObservationCandidate(
+                    source="WINDOWS_SYSTEM",
+                    native_key=native_key,
+                    observed_us=obs_us,
+                    start_us=start_us,
+                    precision_us=precision_us,
+                    relation="LOG_CLEARED",
+                    host_key=host_key,
+                    subject_hint={"type": "USER", "username": acct, "host_key": host_key}
+                    if acct
+                    else {"type": "HOST", "host_key": host_key},
+                    object_hint={"type": "EVENT", "event_kind": "LOG_CLEARED", "host_key": host_key},
+                    context=context,
+                    attributes=attrs,
+                    outcome="success",
+                    physical_ids=pids,
+                    warnings=warnings,
+                )
+            ]
+
+    # 3. TaskScheduler 通道（106/140/141/200/201）
+    if "taskscheduler" in ch_low:
+        task_name = clean_str(_get_ci(ed, "TaskName"))
+        action_name = clean_str(_get_ci(ed, "ActionName", "UserContext"))
+        attrs.update({"task_name": task_name, "action_name": action_name, "command_line": action_name})
+        attrs = {k: v for k, v in attrs.items() if v is not None}
+        return [
+            ObservationCandidate(
+                source="WINDOWS_TASKSCHEDULER",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="SCHEDULED_TASK",
+                host_key=host_key,
+                subject_hint={"type": "HOST", "host_key": host_key},
+                object_hint={"type": "EVENT", "event_kind": "SCHEDULED_TASK", "host_key": host_key},
+                context=context,
+                attributes=attrs,
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # 4. TerminalServices / RDP 通道（21/22/24/25/1149）
+    if "terminalservices" in ch_low and event_id in {21, 22, 24, 25, 1149}:
+        user = clean_str(_get_ci(ed, "User", "Param1"))
+        src_ip = normalize_ip(_get_ci(ed, "Address", "Param3"))
+        attrs.update({"username": user, "src_ip": src_ip, "logon_type": 10})
+        attrs = {k: v for k, v in attrs.items() if v is not None}
+        return [
+            ObservationCandidate(
+                source="WINDOWS_RDP",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="LOGIN",
+                host_key=host_key,
+                subject_hint={"type": "ENDPOINT", "ip": src_ip}
+                if src_ip
+                else {"type": "USER", "username": user, "host_key": host_key},
+                object_hint={"type": "HOST", "host_key": host_key},
+                context={**context, "src_ip": src_ip, "user": user},
+                attributes=attrs,
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # 5. Windows Defender 通道（1116/1117/1121/1122 恶意软件与 ASR 告警；5001/5007/5010/5012 防御关闭/排除项）
+    if "defender" in ch_low:
+        threat = clean_str(_get_ci(ed, "Threat Name", "ThreatName", "ID", "RuleId"))
+        fpath = clean_str(_get_ci(ed, "Path", "TargetCommandline"))
+        new_val = clean_str(_get_ci(ed, "New Value", "NewValue"))
+        rel = (
+            "DEFENSE_IMPAIRMENT"
+            if event_id in {5001, 5007, 5010, 5012}
+            else ("ALERT_EVENT" if event_id in {1116, 1117, 1121, 1122} else "OBSERVED_EVENT")
+        )
+        attrs.update({"signature": threat, "file_path": fpath, "details": new_val})
+        attrs = {k: v for k, v in attrs.items() if v is not None}
+        return [
+            ObservationCandidate(
+                source="WINDOWS_DEFENDER",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation=rel,
+                host_key=host_key,
+                subject_hint={"type": "HOST", "host_key": host_key},
+                object_hint={"type": "FILE", "path": fpath, "host_key": host_key}
+                if fpath
+                else {"type": "EVENT", "event_kind": rel, "host_key": host_key},
+                context=context,
+                attributes=attrs,
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # 6. WMI-Activity 通道（5857/5858/5859/5860/5861）
+    if "wmi-activity" in ch_low:
+        consumer = clean_str(_get_ci(ed, "Consumer", "PossibleCause", "Query"))
+        attrs.update({"consumer": consumer, "user": clean_str(_get_ci(ed, "User"))})
+        attrs = {k: v for k, v in attrs.items() if v is not None}
+        return [
+            ObservationCandidate(
+                source="WINDOWS_WMI",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="WMI_EVENT",
+                host_key=host_key,
+                subject_hint={"type": "HOST", "host_key": host_key},
+                object_hint={"type": "EVENT", "event_kind": "WMI_EVENT", "host_key": host_key},
+                context=context,
+                attributes=attrs,
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # 7. 其他未知 Windows XML 通道：提取常见结构化字段避免丢失关键证据
+    for k_src, k_dst in (
+        ("CommandLine", "command_line"),
+        ("Image", "image_path"),
+        ("TargetFilename", "file_path"),
+        ("TargetObject", "target_object"),
+        ("ServiceName", "service_name"),
+        ("TaskName", "task_name"),
+        ("TargetUserName", "username"),
+        ("SubjectUserName", "subject_user"),
+        ("SourceIp", "src_ip"),
+        ("DestinationIp", "dst_ip"),
+        ("Message", "message"),
+    ):
+        v = clean_str(_get_ci(ed, k_src))
+        if v:
+            attrs[k_dst] = v
+    attrs = {k: v for k, v in attrs.items() if v is not None}
     warnings.append(f"unknown_windows_channel:{channel}")
     return [
         ObservationCandidate(
@@ -266,7 +559,7 @@ def parse_windows_xml_fields(
             subject_hint={"type": "HOST", "host_key": host_key},
             object_hint={"type": "EVENT", "host_key": host_key, "event_id": event_id},
             context=context,
-            attributes=base_attrs,
+            attributes=attrs,
             physical_ids=pids,
             parse_status="PARTIAL",
             warnings=warnings,
@@ -652,6 +945,241 @@ def _build_sysmon_candidates(
                 )
             )
         return results
+
+    if event_id == 2:  # FileCreateTime (Timestomping)
+        subject = _win_proc_hint(host_key=host_key, guid=proc_guid, pid=proc_pid, image=image, user=user)
+        fpath = clean_str(_get_ci(ed, "TargetFilename"))
+        attrs = {
+            **base_attrs,
+            "event_id": 2,
+            "file_path": fpath,
+            "creation_utc_time": clean_str(_get_ci(ed, "CreationUtcTime")),
+            "previous_creation_utc_time": clean_str(_get_ci(ed, "PreviousCreationUtcTime")),
+            "timestomp": True,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="WRITE_FILE",
+                host_key=host_key,
+                subject_hint=subject,
+                object_hint={"type": "FILE", "host_key": host_key, "path": fpath},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id == 6:  # Driver Loaded
+        img_loaded = clean_str(_get_ci(ed, "ImageLoaded"))
+        attrs = {
+            **base_attrs,
+            "event_id": 6,
+            "file_path": img_loaded,
+            "hashes": clean_str(_get_ci(ed, "Hashes")),
+            "signed": clean_str(_get_ci(ed, "Signed")),
+            "signature": clean_str(_get_ci(ed, "Signature")),
+            "signature_status": clean_str(_get_ci(ed, "SignatureStatus")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="LOAD_MODULE",
+                host_key=host_key,
+                subject_hint={"type": "HOST", "host_key": host_key},
+                object_hint={"type": "FILE", "host_key": host_key, "path": img_loaded},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {12, 14}:  # RegistryEvent (Object Create/Delete/Rename)
+        subject = _win_proc_hint(host_key=host_key, guid=proc_guid, pid=proc_pid, image=image, user=user)
+        target_obj = clean_str(_get_ci(ed, "TargetObject"))
+        new_name = clean_str(_get_ci(ed, "NewName"))
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "event_type": clean_str(_get_ci(ed, "EventType")),
+            "target_object": target_obj,
+            "details": new_name,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="MODIFY_REGISTRY",
+                host_key=host_key,
+                subject_hint=subject,
+                object_hint={"type": "REGISTRY_KEY", "host_key": host_key, "path": target_obj},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id == 15:  # FileCreateStreamHash (ADS)
+        subject = _win_proc_hint(host_key=host_key, guid=proc_guid, pid=proc_pid, image=image, user=user)
+        fpath = clean_str(_get_ci(ed, "TargetFilename"))
+        attrs = {
+            **base_attrs,
+            "event_id": 15,
+            "file_path": fpath,
+            "hash": clean_str(_get_ci(ed, "Hash")),
+            "contents": clean_str(_get_ci(ed, "Contents")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="CREATE_FILE",
+                host_key=host_key,
+                subject_hint=subject,
+                object_hint={"type": "FILE", "host_key": host_key, "path": fpath},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {17, 18}:  # Pipe Created / Connected
+        subject = _win_proc_hint(host_key=host_key, guid=proc_guid, pid=proc_pid, image=image, user=user)
+        pipe_name = clean_str(_get_ci(ed, "PipeName"))
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "event_type": "PipeCreated" if event_id == 17 else "PipeConnected",
+            "pipe_name": pipe_name,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="PIPE_EVENT",
+                host_key=host_key,
+                subject_hint=subject,
+                object_hint={"type": "EVENT", "event_kind": "NAMED_PIPE", "pipe_name": pipe_name, "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {19, 20, 21}:  # WMI EventFilter / Consumer / Binding
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "event_type": clean_str(_get_ci(ed, "EventType")),
+            "operation": clean_str(_get_ci(ed, "Operation")),
+            "name": clean_str(_get_ci(ed, "Name")),
+            "query": clean_str(_get_ci(ed, "Query")),
+            "destination": clean_str(_get_ci(ed, "Destination")),
+            "consumer": clean_str(_get_ci(ed, "Consumer")),
+            "filter": clean_str(_get_ci(ed, "Filter")),
+            "command_line": clean_str(_get_ci(ed, "Destination", "Query")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="WMI_EVENT",
+                host_key=host_key,
+                subject_hint={"type": "USER", "username": user, "host_key": host_key}
+                if user
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "EVENT", "event_kind": "WMI_PERSISTENCE", "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {23, 26}:  # FileDelete / FileDeleteDetected
+        subject = _win_proc_hint(host_key=host_key, guid=proc_guid, pid=proc_pid, image=image, user=user)
+        fpath = clean_str(_get_ci(ed, "TargetFilename"))
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "file_path": fpath,
+            "hashes": clean_str(_get_ci(ed, "Hashes")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="DELETE_FILE",
+                host_key=host_key,
+                subject_hint=subject,
+                object_hint={"type": "FILE", "host_key": host_key, "path": fpath},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id == 25:  # ProcessTampering
+        subject = _win_proc_hint(host_key=host_key, guid=proc_guid, pid=proc_pid, image=image, user=user)
+        attrs = {
+            **base_attrs,
+            "event_id": 25,
+            "tamper_type": clean_str(_get_ci(ed, "Type")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SYSMON",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="OPEN_PROCESS",
+                host_key=host_key,
+                subject_hint=subject,
+                object_hint=subject,
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
 
     warnings.append(f"unmapped_sysmon_event_id:{event_id}")
     return [
@@ -1088,6 +1616,307 @@ def _build_security_candidates(
                 object_hint={"type": "EVENT", "event_kind": relation, "host_key": host_key},
                 context=context,
                 attributes=base_attrs,
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id == 4647:  # User Initiated Logoff
+        subject = {
+            "type": "SESSION",
+            "host_key": host_key,
+            "logon_id": tgt_logon or subj_logon,
+            "username": clean_str(_get_ci(ed, "TargetUserName", "SubjectUserName")),
+            "domain": clean_str(_get_ci(ed, "TargetDomainName", "SubjectDomainName")),
+            "sid": normalize_sid(_get_ci(ed, "TargetUserSid", "SubjectUserSid")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="LOGOUT",
+                host_key=host_key,
+                subject_hint=subject,
+                object_hint={"type": "HOST", "host_key": host_key},
+                context=context,
+                attributes={**base_attrs, "event_id": 4647},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id == 1102:  # Audit Log Cleared
+        user = clean_str(_get_ci(ed, "SubjectUserName"))
+        attrs = {
+            **base_attrs,
+            "event_id": 1102,
+            "username": user,
+            "domain": clean_str(_get_ci(ed, "SubjectDomainName")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="LOG_CLEARED",
+                host_key=host_key,
+                subject_hint={"type": "USER", "username": user, "host_key": host_key}
+                if user
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "EVENT", "event_kind": "AUDIT_LOG_CLEARED", "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {4719, 4946, 4947, 4948}:  # Audit Policy / Firewall Rule Changed
+        user = clean_str(_get_ci(ed, "SubjectUserName"))
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "username": user,
+            "rule_name": clean_str(_get_ci(ed, "RuleName", "SubcategoryGuid", "CategoryId")),
+            "audit_policy_changes": clean_str(_get_ci(ed, "AuditPolicyChanges")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="DEFENSE_IMPAIRMENT",
+                host_key=host_key,
+                subject_hint={"type": "USER", "username": user, "host_key": host_key}
+                if user
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "EVENT", "event_kind": "DEFENSE_IMPAIRMENT", "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id == 4697:  # Service Installed in the System
+        svc_name = clean_str(_get_ci(ed, "ServiceName"))
+        svc_file = clean_str(_get_ci(ed, "ServiceFileName"))
+        user = clean_str(_get_ci(ed, "SubjectUserName"))
+        attrs = {
+            **base_attrs,
+            "event_id": 4697,
+            "service_name": svc_name,
+            "image_path": svc_file,
+            "command_line": svc_file,
+            "service_account": clean_str(_get_ci(ed, "ServiceAccount")),
+            "username": user,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="CREATE_SERVICE",
+                host_key=host_key,
+                subject_hint={"type": "USER", "username": user, "host_key": host_key}
+                if user
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "FILE", "path": svc_file, "host_key": host_key}
+                if svc_file
+                else {"type": "EVENT", "event_kind": "CREATE_SERVICE", "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {4698, 4699, 4702}:  # Scheduled Task Created/Deleted/Updated
+        task_name = clean_str(_get_ci(ed, "TaskName"))
+        task_content = clean_str(_get_ci(ed, "TaskContent", "TaskContentNew"))
+        user = clean_str(_get_ci(ed, "SubjectUserName"))
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "task_name": task_name,
+            "command_line": task_content[:800] if task_content else None,
+            "username": user,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="SCHEDULED_TASK",
+                host_key=host_key,
+                subject_hint={"type": "USER", "username": user, "host_key": host_key}
+                if user
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "EVENT", "event_kind": "SCHEDULED_TASK", "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {4720, 4722, 4726, 4728, 4732, 4738, 4740}:  # Account / Group Management
+        subj_user = clean_str(_get_ci(ed, "SubjectUserName"))
+        tgt_user = clean_str(_get_ci(ed, "TargetUserName", "MemberName"))
+        group_name = clean_str(_get_ci(ed, "TargetUserName")) if event_id in {4728, 4732} else None
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "subject_user": subj_user,
+            "target_user": tgt_user,
+            "group_name": group_name,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="ACCOUNT_CHANGE",
+                host_key=host_key,
+                subject_hint={"type": "USER", "username": subj_user, "host_key": host_key}
+                if subj_user
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "USER", "username": tgt_user, "host_key": host_key}
+                if tgt_user
+                else {"type": "EVENT", "event_kind": "ACCOUNT_CHANGE", "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {4798, 4799}:  # Local Account/Group Enumeration
+        proc_name = clean_str(_get_ci(ed, "CallerProcessName"))
+        proc_pid = parse_pid(_get_ci(ed, "CallerProcessId"))
+        tgt_user = clean_str(_get_ci(ed, "TargetUserName"))
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "target_user": tgt_user,
+            "caller_process": proc_name,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="ACCOUNT_ENUM",
+                host_key=host_key,
+                subject_hint=_win_proc_hint(host_key=host_key, pid=proc_pid, image=proc_name)
+                if (proc_name or proc_pid is not None)
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "USER", "username": tgt_user, "host_key": host_key}
+                if tgt_user
+                else {"type": "EVENT", "event_kind": "ACCOUNT_ENUM", "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {5140, 5145}:  # Network Share Object Accessed (SMB)
+        src_ip = normalize_ip(_get_ci(ed, "IpAddress"))
+        src_port = parse_port(_get_ci(ed, "IpPort"))
+        share_name = clean_str(_get_ci(ed, "ShareName"))
+        rel_target = clean_str(_get_ci(ed, "RelativeTargetName"))
+        user = clean_str(_get_ci(ed, "SubjectUserName"))
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "src_ip": src_ip,
+            "src_port": src_port,
+            "share_name": share_name,
+            "relative_target_name": rel_target,
+            "file_path": f"{share_name}\\{rel_target}" if (share_name and rel_target) else share_name,
+            "access_mask": clean_str(_get_ci(ed, "AccessMask")),
+            "username": user,
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation="SHARE_ACCESS",
+                host_key=host_key,
+                subject_hint={"type": "ENDPOINT", "ip": src_ip, "port": src_port}
+                if src_ip
+                else {"type": "USER", "username": user, "host_key": host_key},
+                object_hint={"type": "FILE", "path": attrs.get("file_path"), "host_key": host_key}
+                if attrs.get("file_path")
+                else {"type": "HOST", "host_key": host_key},
+                context={**context, "src_ip": src_ip, "user": user},
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="success",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    if event_id in {4663, 4670}:  # Object/File Access or Permissions Modified
+        proc_name = clean_str(_get_ci(ed, "ProcessName"))
+        proc_pid = parse_pid(_get_ci(ed, "ProcessId"))
+        obj_name = clean_str(_get_ci(ed, "ObjectName"))
+        access_mask = clean_str(_get_ci(ed, "AccessMask")) or ""
+        if event_id == 4670:
+            rel = "MODIFY_ACL"
+        else:
+            rel = "WRITE_FILE" if any(t in access_mask.lower() for t in ("0x2", "0x4", "0x6", "0x10000")) else "READ_FILE"
+        attrs = {
+            **base_attrs,
+            "event_id": event_id,
+            "file_path": obj_name,
+            "access_mask": access_mask or None,
+            "username": clean_str(_get_ci(ed, "SubjectUserName")),
+        }
+        return [
+            ObservationCandidate(
+                source="WINDOWS_SECURITY",
+                native_key=native_key,
+                observed_us=obs_us,
+                start_us=start_us,
+                precision_us=precision_us,
+                relation=rel,
+                host_key=host_key,
+                subject_hint=_win_proc_hint(host_key=host_key, pid=proc_pid, image=proc_name)
+                if (proc_name or proc_pid is not None)
+                else {"type": "HOST", "host_key": host_key},
+                object_hint={"type": "FILE", "path": obj_name, "host_key": host_key}
+                if obj_name
+                else {"type": "EVENT", "event_kind": rel, "host_key": host_key},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
                 outcome="success",
                 physical_ids=pids,
                 warnings=warnings,

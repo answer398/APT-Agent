@@ -659,6 +659,6 @@ def test_prompt_versions_and_role_boundaries_loaded() -> None:
     assert "ACCEPT_ATTACK" in trace_txt
     assert "decoded_is_benign_readonly" in trace_txt
 
-    assert audit_ver == "audit-v6"
+    assert audit_ver == "audit-v8"
     assert "PROMOTE_TO_ATTACK" in audit_txt
     assert "decoded_is_benign_readonly" in audit_txt

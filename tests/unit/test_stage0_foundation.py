@@ -248,7 +248,7 @@ def test_model_client_wire_model_allowlist() -> None:
     assert "PROVENANCE_WIRE_MODEL" in (rejected_client.unavailable_reason or "")
 
     with pytest.raises(ValueError):
-        ModelClient(cfg.model, bm, backend=mock_backend, wire_model="deepseek-v4.1-flash")
+        ModelClient(cfg.model, bm, backend=mock_backend, wire_model="gpt-4o")
 
 
 def test_prediction_strict_contract() -> None:

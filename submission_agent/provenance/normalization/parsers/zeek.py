@@ -88,8 +88,12 @@ def parse_zeek(
         ]
 
     if parsed_obj is not None:
+        if parsed_obj.get("_zeek_comment"):
+            return []
         obj: Any = parsed_obj
     else:
+        if raw.raw_text.lstrip().startswith("#") or not raw.raw_text.strip():
+            return []
         try:
             obj = json.loads(raw.raw_text)
         except json.JSONDecodeError as exc:
@@ -127,10 +131,10 @@ def parse_zeek(
     end_us = (start_us + duration_us) if (start_us is not None and duration_us is not None) else None
 
     uid = clean_str(obj.get("uid"))
-    orig_h = normalize_ip(obj.get("id.orig_h"))
-    orig_p = parse_port(obj.get("id.orig_p"))
-    resp_h = normalize_ip(obj.get("id.resp_h"))
-    resp_p = parse_port(obj.get("id.resp_p"))
+    orig_h = normalize_ip(obj.get("id.orig_h") if obj.get("id.orig_h") is not None else obj.get("id_orig_h"))
+    orig_p = parse_port(obj.get("id.orig_p") if obj.get("id.orig_p") is not None else obj.get("id_orig_p"))
+    resp_h = normalize_ip(obj.get("id.resp_h") if obj.get("id.resp_h") is not None else obj.get("id_resp_h"))
+    resp_p = parse_port(obj.get("id.resp_p") if obj.get("id.resp_p") is not None else obj.get("id_resp_p"))
     proto = normalize_protocol(obj.get("proto"))
 
     # 传感器不是通信端主机，host_key 不把传感器冒充为端点主机
@@ -644,6 +648,229 @@ def parse_zeek(
                     "msg_id": attrs["msg_id"],
                     "subject": attrs["subject"],
                 },
+                context=context,
+                attributes=attrs,
+                outcome="unknown",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # --- 11. ZEEK_KERBEROS ---
+    if source == "ZEEK_KERBEROS":
+        req_type = (clean_str(obj.get("request_type")) or "").upper()
+        relation = "KERBEROS_TGT" if req_type == "AS" else "SERVICE_TICKET"
+        success = obj.get("success")
+        outcome = "success" if success is True else ("failure" if success is False else "unknown")
+        attrs = {
+            "request_type": req_type or None,
+            "client": clean_str(obj.get("client")),
+            "service": clean_str(obj.get("service")),
+            "cipher": clean_str(obj.get("cipher")),
+            "error_msg": clean_str(obj.get("error_msg")),
+            "src_ip": orig_h,
+            "src_port": orig_p,
+            "dst_ip": resp_h,
+            "dst_port": resp_p,
+        }
+        return [
+            ObservationCandidate(
+                source=source,
+                native_key=f"{sensor}:{uid}:{start_us}",
+                observed_us=start_us,
+                start_us=start_us,
+                precision_us=prec_us,
+                relation=relation,
+                host_key=None,
+                subject_hint=_flow_hint(sensor=sensor, uid=uid, src_ip=orig_h, src_port=orig_p, dst_ip=resp_h, dst_port=resp_p, proto=proto),
+                object_hint={"type": "EVENT", "event_kind": relation, "service": attrs["service"]},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome=outcome,
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # --- 12. ZEEK_NTLM ---
+    if source == "ZEEK_NTLM":
+        success = obj.get("success")
+        outcome = "success" if success is True else ("failure" if success is False else "unknown")
+        attrs = {
+            "username": clean_str(obj.get("username")),
+            "hostname": clean_str(obj.get("hostname")),
+            "domainname": clean_str(obj.get("domainname")),
+            "server_nb_computer_name": clean_str(obj.get("server_nb_computer_name")),
+            "server_dns_computer_name": clean_str(obj.get("server_dns_computer_name")),
+            "status": clean_str(obj.get("status")),
+            "src_ip": orig_h,
+            "dst_ip": resp_h,
+            "dst_port": resp_p,
+        }
+        return [
+            ObservationCandidate(
+                source=source,
+                native_key=f"{sensor}:{uid}:{start_us}",
+                observed_us=start_us,
+                start_us=start_us,
+                precision_us=prec_us,
+                relation="CREDENTIAL_VALIDATION",
+                host_key=None,
+                subject_hint=_flow_hint(sensor=sensor, uid=uid, src_ip=orig_h, src_port=orig_p, dst_ip=resp_h, dst_port=resp_p, proto=proto or "tcp"),
+                object_hint={"type": "ENDPOINT", "ip": resp_h, "port": resp_p} if resp_h else {"type": "EVENT", "event_kind": "NTLM"},
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome=outcome,
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # --- 13. ZEEK_SMB_FILES / ZEEK_SMB_MAPPING ---
+    if source in {"ZEEK_SMB_FILES", "ZEEK_SMB_MAPPING"}:
+        action = (clean_str(obj.get("action")) or "").upper()
+        path = clean_str(obj.get("path"))
+        name = clean_str(obj.get("name"))
+        full_path = f"{path}\\{name}" if (path and name) else (path or name)
+        relation = "SHARE_ACCESS"
+        if source == "ZEEK_SMB_FILES":
+            if "WRITE" in action or "OPEN" in action:
+                relation = "TRANSFER_FILE"
+            elif "DELETE" in action:
+                relation = "DELETE_FILE"
+        attrs = {
+            "action": action or None,
+            "share_name": path,
+            "file_path": full_path,
+            "share_type": clean_str(obj.get("share_type")),
+            "size": parse_int(obj.get("size")),
+            "src_ip": orig_h,
+            "dst_ip": resp_h,
+            "dst_port": resp_p,
+        }
+        return [
+            ObservationCandidate(
+                source=source,
+                native_key=f"{sensor}:{uid}:{start_us}:{full_path or ''}",
+                observed_us=start_us,
+                start_us=start_us,
+                precision_us=prec_us,
+                relation=relation,
+                host_key=None,
+                subject_hint=_flow_hint(sensor=sensor, uid=uid, src_ip=orig_h, src_port=orig_p, dst_ip=resp_h, dst_port=resp_p, proto=proto or "tcp"),
+                object_hint={"type": "FILE", "path": full_path} if full_path else _endpoint_hint(resp_h, resp_p, proto),
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome="unknown",
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # --- 14. ZEEK_RDP / ZEEK_SSH ---
+    if source in {"ZEEK_RDP", "ZEEK_SSH"}:
+        auth_ok = obj.get("auth_success")
+        result_str = (clean_str(obj.get("result")) or "").lower()
+        if auth_ok is True or "encrypted" in result_str or "success" in result_str:
+            outcome = "success"
+        elif auth_ok is False or "fail" in result_str or "denied" in result_str:
+            outcome = "failure"
+        else:
+            outcome = "unknown"
+        relation = "LOGIN_FAILED" if outcome == "failure" else "LOGIN"
+        attrs = {
+            "protocol": "rdp" if source == "ZEEK_RDP" else "ssh",
+            "cookie": clean_str(obj.get("cookie")),
+            "client": clean_str(obj.get("client")),
+            "server": clean_str(obj.get("server")),
+            "auth_attempts": parse_int(obj.get("auth_attempts")),
+            "direction": clean_str(obj.get("direction")),
+            "result": result_str or None,
+            "src_ip": orig_h,
+            "src_port": orig_p,
+            "dst_ip": resp_h,
+            "dst_port": resp_p,
+        }
+        return [
+            ObservationCandidate(
+                source=source,
+                native_key=f"{sensor}:{uid}:{start_us}",
+                observed_us=start_us,
+                start_us=start_us,
+                precision_us=prec_us,
+                relation=relation,
+                host_key=None,
+                subject_hint=_flow_hint(sensor=sensor, uid=uid, src_ip=orig_h, src_port=orig_p, dst_ip=resp_h, dst_port=resp_p, proto=proto or "tcp"),
+                object_hint=_endpoint_hint(resp_h, resp_p, proto or "tcp"),
+                context=context,
+                attributes={k: v for k, v in attrs.items() if v is not None},
+                outcome=outcome,
+                physical_ids=pids,
+                warnings=warnings,
+            )
+        ]
+
+    # --- 15. ZEEK_DCE_RPC / ZEEK_FTP / ZEEK_NOTICE / ZEEK_WEIRD / 其他扩展 Zeek 流 ---
+    if source in {
+        "ZEEK_DCE_RPC",
+        "ZEEK_FTP",
+        "ZEEK_NOTICE",
+        "ZEEK_WEIRD",
+        "ZEEK_TUNNEL",
+        "ZEEK_MYSQL",
+        "ZEEK_IRC",
+        "ZEEK_DPD",
+        "ZEEK_SOFTWARE",
+        "ZEEK_SIP",
+        "ZEEK_SNMP",
+        "ZEEK_RADIUS",
+    }:
+        relation = "NETWORK_CONNECT"
+        if source == "ZEEK_FTP":
+            cmd = (clean_str(obj.get("command")) or "").upper()
+            if cmd in {"STOR", "RETR", "APPE", "PUT", "GET"}:
+                relation = "TRANSFER_FILE"
+        elif source == "ZEEK_NOTICE":
+            relation = "ALERT_EVENT"
+        attrs = {
+            "src_ip": orig_h or normalize_ip(obj.get("src")),
+            "src_port": orig_p or parse_port(obj.get("p")),
+            "dst_ip": resp_h or normalize_ip(obj.get("dst")),
+            "dst_port": resp_p,
+            "proto": proto,
+            "endpoint": clean_str(obj.get("endpoint")),
+            "operation": clean_str(obj.get("operation")),
+            "command": clean_str(obj.get("command")),
+            "arg": clean_str(obj.get("arg")),
+            "user": clean_str(obj.get("user")),
+            "note": clean_str(obj.get("note")),
+            "signature": clean_str(obj.get("note") or obj.get("name")),
+            "message": clean_str(obj.get("msg") or obj.get("addl") or obj.get("cmd")),
+            "sub": clean_str(obj.get("sub")),
+            "tunnel_type": clean_str(obj.get("tunnel_type")),
+        }
+        attrs = {k: v for k, v in attrs.items() if v is not None}
+        subj = (
+            _flow_hint(sensor=sensor, uid=uid, src_ip=attrs.get("src_ip"), src_port=attrs.get("src_port"), dst_ip=attrs.get("dst_ip"), dst_port=attrs.get("dst_port"), proto=proto)
+            if uid
+            else _endpoint_hint(attrs.get("src_ip"), attrs.get("src_port"), proto)
+        )
+        obj_hint = (
+            _endpoint_hint(attrs.get("dst_ip"), attrs.get("dst_port"), proto)
+            if attrs.get("dst_ip")
+            else {"type": "EVENT", "event_kind": source, "sensor": sensor}
+        )
+        return [
+            ObservationCandidate(
+                source=source,
+                native_key=f"{sensor}:{uid or raw.record_index}:{start_us}",
+                observed_us=start_us,
+                start_us=start_us,
+                precision_us=prec_us,
+                relation=relation,
+                host_key=None,
+                subject_hint=subj,
+                object_hint=obj_hint,
                 context=context,
                 attributes=attrs,
                 outcome="unknown",

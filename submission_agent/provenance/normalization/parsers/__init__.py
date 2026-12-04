@@ -15,12 +15,17 @@ from submission_agent.provenance.ingestion.reader import (
     RawRecord,
     iter_records_with_parsed,
 )
-from submission_agent.provenance.normalization.fields import infer_host_from_filepath
 from submission_agent.provenance.normalization.models import ObservationCandidate
 from submission_agent.provenance.normalization.parsers.ecar import parse_ecar
 from submission_agent.provenance.normalization.parsers.text_logs import (
+    parse_auditd,
     parse_bash_history,
+    parse_generic_jsonl,
+    parse_squid,
+    parse_suricata,
     parse_syslog,
+    parse_universal_text,
+    parse_wazuh,
     parse_web_access,
 )
 from submission_agent.provenance.normalization.parsers.windows_xml import (
@@ -48,30 +53,31 @@ def parse_record(raw: RawRecord, *, pre_parsed: Any = None) -> list[ObservationC
         return parse_bash_history(raw)
     if src == "WEB_ACCESS":
         return parse_web_access(raw)
+    if src == "AUDITD":
+        return parse_auditd(raw)
+    if src == "SURICATA":
+        return parse_suricata(raw)
+    if src == "SQUID":
+        return parse_squid(raw)
+    if src == "WAZUH":
+        return parse_wazuh(raw, parsed_obj=pre_parsed if isinstance(pre_parsed, dict) else None)
+    if src == "JSONL":
+        return parse_generic_jsonl(raw, parsed_obj=pre_parsed if isinstance(pre_parsed, dict) else None)
 
-    return [
-        ObservationCandidate(
-            source=src,
-            native_key=f"{raw.filepath}:{raw.record_index}",
-            relation="OBSERVED_EVENT",
-            host_key=infer_host_from_filepath(raw.filepath),
-            subject_hint={"type": "HOST", "host_key": infer_host_from_filepath(raw.filepath)},
-            object_hint={"type": "EVENT", "event_kind": "UNKNOWN_SOURCE"},
-            attributes={"raw_text": raw.raw_text},
-            physical_ids=list(raw.physical_ids),
-            parse_status="PARTIAL",
-            warnings=[f"unknown_source:{src}"],
-        )
-    ]
+    return parse_universal_text(raw)
 
 
 def iter_parsed_file_records(
     filepath: str,
     disk_path: Path,
     pos_map: dict[int, tuple[str, ...]],
+    *,
+    strict_xml: bool = True,
 ) -> Iterator[tuple[RawRecord, list[ObservationCandidate]]]:
     """单遍流式读取并语义解析单个日志文件（消除 XML 二次解析与 JSONL 二次 json.loads）。"""
-    for raw, pre_parsed in iter_records_with_parsed(filepath, disk_path, pos_map):
+    for raw, pre_parsed in iter_records_with_parsed(
+        filepath, disk_path, pos_map, strict_xml=strict_xml
+    ):
         yield raw, parse_record(raw, pre_parsed=pre_parsed)
 
 

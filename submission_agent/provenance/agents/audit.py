@@ -323,8 +323,8 @@ class AuditAgent:
         run_id: str,
         feature_version: str = "v1",
         valid_physical_ids: set[str] | None = None,
-        max_raw_previews: int = 6,
-        raw_preview_bytes: int = 280,
+        max_raw_previews: int = 4,
+        raw_preview_bytes: int = 220,
     ) -> None:
         self._repo = repo
         self._store = run_store
@@ -641,7 +641,30 @@ class AuditAgent:
             )
             has_anomalous_tls = any(r in ("TLS_HANDSHAKE", "CERT_OBSERVED") for r in rels)
             has_inj = any(r in ("OPEN_PROCESS", "REMOTE_THREAD_CREATE") for r in rels)
+            has_high_signal_rel = any(
+                r
+                in (
+                    "CREATE_SERVICE",
+                    "SCHEDULED_TASK",
+                    "WMI_EVENT",
+                    "LOG_CLEARED",
+                    "DEFENSE_IMPAIRMENT",
+                    "PIPE_EVENT",
+                    "SHARE_ACCESS",
+                    "ACCOUNT_CHANGE",
+                    "ALERT_EVENT",
+                )
+                for r in rels
+            )
+            has_ids_or_exploit_sig = any(
+                bool((ed.get("attrs") or {}).get("signature"))
+                or bool((ed.get("attrs") or {}).get("rule_level"))
+                or bool((ed.get("attrs") or {}).get("note"))
+                for ed in att_edges
+            )
             has_exec_or_load = bool(spawn_edges) or has_load_or_read or has_inj
+            if has_high_signal_rel or has_ids_or_exploit_sig:
+                return "HIGH_SIGNAL_EVENT" if len(att_edges) <= 2 else "MULTI_STAGE_CHAIN"
             if has_any_file_write and not has_exec_or_load and not has_net:
                 return "UNEXECUTED_FILE_WRITE"
             if has_net and not has_exec_or_load and not has_file_write and not has_anomalous_tls:
@@ -684,7 +707,7 @@ class AuditAgent:
             # 确保全部 ATTACK 成员都进入审计视野，收紧非 ATTACK 成员上限控制 Audit 上下文体积
             attack_only = [m for m in filtered_members if str(m["role"]) == "ATTACK"]
             non_attack = [m for m in filtered_members if str(m["role"]) != "ATTACK"]
-            max_non_attack = max(8, 18 - len(attack_only))
+            max_non_attack = max(6, 14 - len(attack_only))
             selected_members = [*attack_only, *non_attack[:max_non_attack]]
 
             attack_edge_dicts = [
@@ -742,7 +765,8 @@ class AuditAgent:
             for m in selected_members:
                 eid = int(m["edge_id"])
                 ed = edges_map.get(eid)
-                ev_pids = [ev["physical_id"] for ev in (ed.get("evidence") or [])[:4]] if ed else []
+                ev_cap = 4 if str(m["role"]) == "ATTACK" else 2
+                ev_pids = [ev["physical_id"] for ev in (ed.get("evidence") or [])[:ev_cap]] if ed else []
                 if str(m["role"]) == "ATTACK":
                     attack_preview_candidates.extend(exportable_by_edge.get(eid, ev_pids[:2])[:2])
                 elif str(m["role"]) == "DEFER" and eid == seed_eid:
@@ -939,9 +963,10 @@ class AuditAgent:
                 messages=messages,
                 schema=AuditAgentOutput,
                 max_tokens=None,
-                reasoning_effort=self._config.model.reasoning_effort,
+                reasoning_effort=None,
                 scenario_deadline=scenario_deadline,
                 scenario_cost_cap=scenario_cost_cap,
+                stage="audit",
             )
             call_res.model_calls += int(resp.usage.api_calls)
             if resp.usage.prompt_tokens is not None:
