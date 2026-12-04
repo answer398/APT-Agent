@@ -255,7 +255,7 @@ def test_audit_agent_remove_fp_keep_context_requery_and_reseed_loop(tmp_path: Pa
     assert audit_json.is_file()
     audit_data = json.loads(audit_json.read_text(encoding="utf-8"))
     assert audit_data["run_id"] == "wf-audit-loop-01"
-    assert audit_data["prompt_version"] == "audit-v3"
+    assert audit_data["prompt_version"] == "audit-v6"
 
     # 被 REMOVE_FROM_ATTACK 移除的 106 不得进入 predict.json，但事实库原文完整保留
     pred = json.loads(pred_out.read_text(encoding="utf-8"))

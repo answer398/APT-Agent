@@ -402,7 +402,7 @@ _PCT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
 
 # 严格只读 PowerShell 运维诊断白名单（仅限常见只读 Get/Test 查询与纯管道筛选）
 _BENIGN_PS_LEAD_RE = re.compile(
-    r"""^\s*(?:Get-HotFix|Get-Process|Get-Service|Get-EventLog|Get-WinEvent|Get-ScheduledTask|Get-ChildItem|Get-Item|Get-Date|Get-ComputerInfo|Get-Disk|Get-Volume|Get-NetAdapter|Get-NetIPAddress|Test-NetConnection|Get-WmiObject\s+(?:Win32_LogicalDisk|Win32_OperatingSystem|Win32_ComputerSystem|Win32_QuickFixEngineering)|Get-CimInstance\s+(?:Win32_LogicalDisk|Win32_OperatingSystem|Win32_ComputerSystem))\b""",
+    r"""^\s*(?:Get-HotFix|Get-Process|Get-Service|Get-EventLog|Get-WinEvent|Get-ScheduledTask|Get-ChildItem|Get-Item|Get-Date|Get-ComputerInfo|Get-Disk|Get-Volume|Get-NetAdapter|Get-NetIPAddress|Test-NetConnection|(?:Get-WmiObject|Get-CimInstance)\s+(?:Win32_LogicalDisk|Win32_OperatingSystem|Win32_ComputerSystem|Win32_QuickFixEngineering|Win32_Service|Win32_Process|Win32_Product))\b""",
     re.IGNORECASE,
 )
 _BENIGN_PS_PIPE_CMDLETS = frozenset(

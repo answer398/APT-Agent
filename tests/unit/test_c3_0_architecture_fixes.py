@@ -721,8 +721,8 @@ def test_c30_5_commit_audit_reseed_does_not_swallow_requery_step_expansion(tmp_p
         )
         assert res["next_route"] == "seed"
         assert len(res["pending_reseed_requests"]) == 1
-        # 必须扩容至 40 + min(3 + 1*2, 8) = 45，而不是维持 40 导致回跳后立刻空转！
-        assert res["max_trace_steps"] == 45
+        # 必须同步扩容 max_trace_steps（40 + min(3 + 1*8, 14) = 51），而不是维持 40 导致回跳后立刻空转！
+        assert res["max_trace_steps"] == 51
         assert res["stop_reason"] is None
         assert rt.last_audit_report is None  # promoted_to_attack > 0 必须失效缓存
 

@@ -108,6 +108,8 @@ class _EdgeRow:
     pattern_role: str | None = None
     signature: str = ""
     sig_count: int = 1
+    sig_host_spread: int = 1
+    global_sig_count: int = 1
     # 以下字段仅对最终入池的少量候选边（通常 <= 300）延迟补全，避免全表反序列化 attrs_json
     subject_name: str | None = None
     object_name: str | None = None
@@ -150,6 +152,8 @@ class SeedCandidate:
     cluster_key: str | None = None
     cluster_distinct_sigs: int = 0
     cluster_distinct_rels: int = 0
+    sig_host_spread: int = 1
+    global_sig_count: int = 1
     cluster_members: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -596,6 +600,10 @@ def _hydrate_selected_rows(
                 row_obj.cluster_distinct_sigs = int(feat["cluster_distinct_sigs"])
             if "cluster_distinct_rels" in feat and feat["cluster_distinct_rels"] is not None:
                 row_obj.cluster_distinct_rels = int(feat["cluster_distinct_rels"])
+            if "sig_host_spread" in feat and feat["sig_host_spread"] is not None:
+                row_obj.sig_host_spread = int(feat["sig_host_spread"])
+            if "global_sig_count" in feat and feat["global_sig_count"] is not None:
+                row_obj.global_sig_count = int(feat["global_sig_count"])
             row_obj.key_attrs = _extract_compact_attrs(row_obj.relation, eattrs)
 
         for r in conn.execute(
@@ -733,9 +741,12 @@ def _build_candidate_pools(
                         seen_ids.add(r.edge_id)
 
             rank_fn = lambda r: r.rank_score + 0.15 * r.cluster_score
+            # 纯稀有度+高聚集子配额：显式优先零规则(rule_score==0)的高稀有度异常簇，
+            # 防止未命中预设规则的隐蔽/自定义二进制执行被高频规则噪声挤出 Top-K
             rarity_fn = lambda r: (
-                max(r.rarity_score, r.cluster_score)
-                + 0.35 * r.cluster_score
+                (28.0 if (r.rule_score == 0.0 and r.rarity_score >= 92.0 and r.cluster_score >= 45.0) else 0.0)
+                + max(r.rarity_score, r.cluster_score)
+                + 0.40 * r.cluster_score
                 + (20.0 / float(max(1, r.sig_count)))
                 + (8.0 if r.low_support else 0.0)
             )
@@ -977,26 +988,30 @@ def _merge_and_fold_pools(
         if not active_pools:
             break
 
-        # 1. HIGH_RULE：头部强信号本轮取 2 条，否则取 1 条
+        # 1. HIGH_RULE：首轮强信号取 2 条，后续每轮取 1 条，避免高频噪声规则垄断 Top-32 槽位
         if "HIGH_RULE" in active_pools:
             hr_q = pool_queues["HIGH_RULE"]
             hr_head = _peek_unseen_head(hr_q, seen_eids)
-            hr_slots = 2 if (hr_head is not None and (hr_head.rule_score >= 65.0 or hr_head.rank_score >= 55.0)) else 1
+            hr_slots = (
+                2
+                if (
+                    cycle_idx == 0
+                    and hr_head is not None
+                    and (hr_head.rule_score >= 65.0 or hr_head.rank_score >= 55.0)
+                )
+                else 1
+            )
             for _ in range(hr_slots):
                 item = _pop_unseen_item(hr_q, seen_eids)
                 if item is None:
                     break
                 ordered_eids.append(item.edge_id)
 
-        # 2. PATTERN：头部强组合信号本轮取 2 条，否则取 1 条
+        # 2. PATTERN：每轮取 1 条（防止宽泛组合模式挤占域内纯稀有度与高信号簇）
         if "PATTERN" in active_pools:
             pt_q = pool_queues["PATTERN"]
-            pt_head = _peek_unseen_head(pt_q, seen_eids)
-            pt_slots = 2 if (pt_head is not None and (pt_head.rank_score >= 50.0 or pt_head.cluster_score >= 45.0)) else 1
-            for _ in range(pt_slots):
-                item = _pop_unseen_item(pt_q, seen_eids)
-                if item is None:
-                    break
+            item = _pop_unseen_item(pt_q, seen_eids)
+            if item is not None:
                 ordered_eids.append(item.edge_id)
 
         # 3. 4 个功能池按当轮头部最高信号密度排序，每池各取 1 条（保证跨域覆盖同时高信号域优先）
@@ -1062,6 +1077,8 @@ def _merge_and_fold_pools(
             cluster_key=r.cluster_key,
             cluster_distinct_sigs=r.cluster_distinct_sigs,
             cluster_distinct_rels=r.cluster_distinct_rels,
+            sig_host_spread=r.sig_host_spread,
+            global_sig_count=r.global_sig_count,
         )
         raw_candidates.append(cand)
         all_by_eid[eid] = cand

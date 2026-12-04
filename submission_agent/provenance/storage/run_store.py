@@ -786,6 +786,24 @@ class RunStore:
             )
             return cur.rowcount > 0
 
+    def close_graph_as_rejected(
+        self,
+        *,
+        run_id: str,
+        graph_id: int,
+        reason: str = "AUDIT_REMOVED_ALL_ATTACKS",
+    ) -> bool:
+        """审计清空某子图全部攻击/待审边后将其关闭，阻止反馈轮继续对其浪费 Trace/Audit 配额。"""
+        now = time.time()
+        canon_gid = self.resolve_canonical_graph_id(graph_id)
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE attack_graphs SET status = 'AUDIT_REJECTED', stop_reason = ?, updated_at = ? "
+                "WHERE run_id = ? AND graph_id = ? AND status != 'MERGED';",
+                (reason, now, run_id, canon_gid),
+            )
+            return cur.rowcount > 0
+
     def append_audit_issues(
         self,
         *,
@@ -963,32 +981,37 @@ class RunStore:
         ).fetchone()
         return int(row[0]) if row else 0
 
-    def pop_next_trace_task(
+    def pop_next_trace_tasks(
         self,
         run_id: str,
         *,
+        limit: int = 1,
         max_total_tasks: int | None = None,
         max_tasks_per_graph: int | None = None,
         core_graph_depth_quota: int = 4,
-    ) -> dict[str, Any] | None:
-        """分层调度弹出下一条 PENDING 任务：
+    ) -> list[dict[str, Any]]:
+        """分层公平调度一次性弹出至多 limit 条互不相同 graph_id 的 PENDING 任务：
         1. Audit 定向 REQUERY 高优通道（task_source='audit_requery'）优先出队，不被 0 步噪声图饿死；
         2. 已发现有效因果链且未停滞的核心子图优先获得 core_graph_depth_quota 跳深挖配额；
-        3. 其余常规子图按 tasks_executed ASC, priority DESC 公平轮询。
+        3. 其余常规子图按 tasks_executed ASC, priority DESC 公平轮询；
+        4. 同波次内严格保证互不相同 graph_id 且跳过已有 RUNNING 任务的图，避免同图并发写冲突。
         """
+        eff_limit = max(1, int(limit))
         now = time.time()
         quota = max(1, int(core_graph_depth_quota))
         with self._conn:
             if max_total_tasks is not None:
                 done_total = self.count_executed_tasks(run_id)
-                if done_total >= max_total_tasks:
+                remaining_budget = max_total_tasks - done_total
+                if remaining_budget <= 0:
                     self._conn.execute(
                         "UPDATE attack_graphs SET status = 'BUDGET_EXHAUSTED', "
                         "stop_reason = COALESCE(stop_reason, 'MAX_TASKS_REACHED'), updated_at = ? "
                         "WHERE run_id = ? AND status = 'ACTIVE';",
                         (now, run_id),
                     )
-                    return None
+                    return []
+                eff_limit = min(eff_limit, remaining_budget)
 
             # 若有单图任务上限，把超限且无待执行 audit_requery 的 ACTIVE 子图标为 BUDGET_EXHAUSTED
             if max_tasks_per_graph is not None:
@@ -1003,7 +1026,7 @@ class RunStore:
                     (now, run_id, int(max_tasks_per_graph)),
                 )
 
-            row = self._conn.execute(
+            rows = self._conn.execute(
                 "SELECT t.* FROM trace_tasks t "
                 "JOIN attack_graphs g ON g.graph_id = t.graph_id "
                 "LEFT JOIN ("
@@ -1011,21 +1034,32 @@ class RunStore:
                 "  FROM causal_links WHERE UPPER(strength) IN ('STRONG', 'MEDIUM') "
                 "  GROUP BY graph_id"
                 ") cl ON cl.graph_id = g.graph_id "
+                "LEFT JOIN ("
+                "  SELECT graph_id, "
+                "         SUM(CASE WHEN role = 'ATTACK' THEN 1 ELSE 0 END) AS attack_cnt "
+                "  FROM graph_members GROUP BY graph_id"
+                ") gm ON gm.graph_id = g.graph_id "
                 "WHERE t.run_id = ? AND t.status = 'PENDING' AND g.status = 'ACTIVE' "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM trace_tasks rt "
+                "  WHERE rt.run_id = t.run_id AND rt.graph_id = t.graph_id AND rt.status = 'RUNNING'"
+                ") "
                 "ORDER BY "
                 "  CASE WHEN t.task_source = 'audit_requery' THEN 0 ELSE 1 END ASC, "
                 "  CASE "
                 "    WHEN t.task_source = 'audit_requery' THEN 0 "
-                "    WHEN COALESCE(cl.strong_link_cnt, 0) > 0 AND g.stagnation_rounds = 0 AND g.tasks_executed < ? THEN 0 "
-                "    ELSE 1 "
+                "    WHEN COALESCE(gm.attack_cnt, 0) > 0 AND COALESCE(cl.strong_link_cnt, 0) > 0 AND g.tasks_executed < ? THEN 0 "
+                "    WHEN g.tasks_executed < 2 THEN 1 "
+                "    WHEN COALESCE(gm.attack_cnt, 0) > 0 THEN 2 "
+                "    ELSE 3 "
                 "  END ASC, "
                 "  CASE WHEN t.task_source = 'audit_requery' THEN 0 ELSE g.tasks_executed END ASC, "
-                "  t.priority DESC, t.depth ASC, t.task_id ASC "
-                "LIMIT 1;",
+                "  t.priority DESC, t.depth ASC, t.task_id ASC;",
                 (run_id, quota),
-            ).fetchone()
-            if row is None:
-                # 将没有 PENDING 任务的 ACTIVE 子图标为 QUIESCENT
+            ).fetchall()
+
+            if not rows:
+                # 将没有 PENDING/RUNNING 任务的 ACTIVE 子图标为 QUIESCENT
                 self._conn.execute(
                     "UPDATE attack_graphs SET status = 'QUIESCENT', "
                     "stop_reason = COALESCE(stop_reason, 'QUEUE_EMPTY'), updated_at = ? "
@@ -1034,17 +1068,45 @@ class RunStore:
                     ");",
                     (now, run_id),
                 )
-                return None
+                return []
 
-            task_id = int(row["task_id"])
-            self._conn.execute(
-                "UPDATE trace_tasks SET status = 'RUNNING', updated_at = ? WHERE task_id = ?;",
-                (now, task_id),
-            )
-            task = dict(row)
-            task["status"] = "RUNNING"
-            task["updated_at"] = now
-            return task
+            picked_tasks: list[dict[str, Any]] = []
+            seen_graphs: set[int] = set()
+            for row in rows:
+                gid = int(row["graph_id"])
+                if gid in seen_graphs:
+                    continue
+                seen_graphs.add(gid)
+                task_id = int(row["task_id"])
+                self._conn.execute(
+                    "UPDATE trace_tasks SET status = 'RUNNING', updated_at = ? WHERE task_id = ?;",
+                    (now, task_id),
+                )
+                task = dict(row)
+                task["status"] = "RUNNING"
+                task["updated_at"] = now
+                picked_tasks.append(task)
+                if len(picked_tasks) >= eff_limit:
+                    break
+            return picked_tasks
+
+    def pop_next_trace_task(
+        self,
+        run_id: str,
+        *,
+        max_total_tasks: int | None = None,
+        max_tasks_per_graph: int | None = None,
+        core_graph_depth_quota: int = 4,
+    ) -> dict[str, Any] | None:
+        """兼容单任务弹出接口：委托至 pop_next_trace_tasks(limit=1)。"""
+        tasks = self.pop_next_trace_tasks(
+            run_id,
+            limit=1,
+            max_total_tasks=max_total_tasks,
+            max_tasks_per_graph=max_tasks_per_graph,
+            core_graph_depth_quota=core_graph_depth_quota,
+        )
+        return tasks[0] if tasks else None
 
     def fail_trace_task(self, task_id: int, *, reason: str = "") -> None:
         now = time.time()
@@ -1062,6 +1124,15 @@ class RunStore:
                     "UPDATE attack_graphs SET tasks_executed = tasks_executed + 1, updated_at = ? WHERE graph_id = ?;",
                     (now, int(row["graph_id"])),
                 )
+
+    def mark_trace_task_done(self, task_id: int) -> None:
+        """将已被生命周期闭环或去重覆盖的冗余 PENDING 任务标记为 DONE，不计入失败或停滞。"""
+        now = time.time()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE trace_tasks SET status = 'DONE', updated_at = ? WHERE task_id = ? AND status = 'PENDING';",
+                (now, int(task_id)),
+            )
 
     def commit_trace_step(
         self,
@@ -1226,13 +1297,70 @@ class RunStore:
             merged_qs = prev_qs + added_qs
 
             prev_stag = int(g_row["stagnation_rounds"]) if g_row else 0
-            new_stag = 0 if (added_facts > 0 or added_links > 0 or len(added_qs) > 0) else (prev_stag + 1)
-            new_exec = (int(g_row["tasks_executed"]) if g_row else 0) + 1
+            # 若仅因合图/重复查询导致的 ALL_CANDIDATES_KNOWN 快速跳过（零模型调用），不计入停滞轮次，
+            # 防止重复旧任务提前触发 STAGNATION 饿死同图内尚未执行的高价值新任务（如 READ_FILE 写入链追查）。
+            is_known_skip = (
+                isinstance(output_payload, dict)
+                and output_payload.get("skipped_reason") == "ALL_CANDIDATES_KNOWN"
+            )
+            if is_known_skip:
+                new_stag = prev_stag
+                new_exec = int(g_row["tasks_executed"]) if g_row else 0
+            else:
+                new_stag = 0 if (added_facts > 0 or added_links > 0 or len(added_qs) > 0) else (prev_stag + 1)
+                new_exec = (int(g_row["tasks_executed"]) if g_row else 0) + 1
 
             self._conn.execute(
                 "UPDATE trace_tasks SET status = 'DONE', updated_at = ? WHERE task_id = ?;",
                 (now, int(task_id)),
             )
+
+            # 良性噪声子图早停止损：
+            # 1) 单步全拒且主动放弃追查（added_facts=0, added_links=0, new_tasks=[], att_cnt=0, rej_cnt>=3）；
+            # 2) 单步批量全拒纯噪声（added_facts=0, added_links=0, att_cnt=0, rej_cnt>=8，整个邻域 8+ 边全被拒且无任何上下文/因果）；
+            # 3) 已跑满双方向初始探查（new_exec>=2）仍 0 ATTACK 边且累计 >=4 条明确 REJECT 边、本步无新 ATTACK 发现，
+            #    立即关闭该死胡同噪声子图的剩余猜测任务，将波次预算集中留给真实攻击链。
+            att_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM graph_members WHERE graph_id = ? AND role = 'ATTACK';",
+                    (canon_gid,),
+                ).fetchone()[0]
+            )
+            rej_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM graph_members WHERE graph_id = ? AND role = 'REJECT';",
+                    (canon_gid,),
+                ).fetchone()[0]
+            )
+            has_new_attack_update = any(str(m.get("role")) == "ATTACK" for m in member_updates)
+            benign_rejected_stop = (
+                (
+                    added_facts == 0
+                    and added_links == 0
+                    and len(new_tasks) == 0
+                    and att_cnt == 0
+                    and rej_cnt >= 3
+                )
+                or (
+                    added_facts == 0
+                    and added_links == 0
+                    and att_cnt == 0
+                    and rej_cnt >= 8
+                    and not has_new_attack_update
+                )
+                or (
+                    new_exec >= 2
+                    and att_cnt == 0
+                    and rej_cnt >= 4
+                    and not has_new_attack_update
+                )
+            )
+            if benign_rejected_stop:
+                self._conn.execute(
+                    "UPDATE trace_tasks SET status = 'DONE', updated_at = ? "
+                    "WHERE graph_id = ? AND status = 'PENDING';",
+                    (now, canon_gid),
+                )
 
             # 检查是否还有剩余 PENDING 任务
             pending_cnt = int(
@@ -1243,7 +1371,10 @@ class RunStore:
             )
             new_status = "ACTIVE"
             stop_reason: str | None = None
-            if new_stag >= stagnation_limit:
+            if benign_rejected_stop:
+                new_status = "QUIESCENT"
+                stop_reason = "BENIGN_REJECTED"
+            elif new_stag >= stagnation_limit:
                 new_status = "QUIESCENT"
                 stop_reason = "STAGNATION"
             elif pending_cnt == 0:

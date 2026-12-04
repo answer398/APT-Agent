@@ -651,14 +651,14 @@ def test_prompt_versions_and_role_boundaries_loaded() -> None:
     trace_txt, trace_ver = load_trace_prompt()
     audit_txt, audit_ver = load_audit_prompt()
 
-    assert seed_ver == "seed-v2"
+    assert seed_ver == "seed-v5"
     assert "decoded_is_benign_readonly" in seed_txt
     assert "cluster_members" in seed_txt
 
-    assert trace_ver == "trace-v3"
+    assert trace_ver == "trace-v7"
     assert "ACCEPT_ATTACK" in trace_txt
     assert "decoded_is_benign_readonly" in trace_txt
 
-    assert audit_ver == "audit-v3"
+    assert audit_ver == "audit-v6"
     assert "PROMOTE_TO_ATTACK" in audit_txt
     assert "decoded_is_benign_readonly" in audit_txt

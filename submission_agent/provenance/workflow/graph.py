@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -100,8 +101,8 @@ def run_scenario_workflow(
     run_id: str,
     config: AppConfig | None = None,
     feature_version: str | None = None,
-    max_seed_candidates: int = 48,
-    max_trace_steps: int = 40,
+    max_seed_candidates: int = 32,
+    max_trace_steps: int = 24,
     remaining_calls: int | None = None,
     scenario_deadline: float | None = None,
     scenario_cost_cap: float | None = None,
@@ -109,8 +110,9 @@ def run_scenario_workflow(
     valid_physical_ids: set[str] | None = None,
     resume: bool = False,
     interrupt_before: list[str] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
-    """执行或恢复单场景 LangGraph 阶段 2—4 工作流。"""
+    """执行或恢复单场景 LangGraph 阶段 2—4 工作流（含 C2 受控并发与 25/50/25 时间护栏）。"""
     cfg = config or load_config()
     eff_feature_ver = feature_version or cfg.detection.feature_version
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +120,9 @@ def run_scenario_workflow(
     with ProvenanceRepository(db_path, busy_timeout_ms=cfg.storage.busy_timeout_ms) as repo:
         with RunStore(run_db_path, busy_timeout_ms=cfg.storage.busy_timeout_ms) as run_store:
             meta = repo.meta
+            rt_kwargs: dict[str, Any] = {}
+            if clock is not None:
+                rt_kwargs["clock"] = clock
             runtime = WorkflowRuntime(
                 db_path=db_path,
                 repo=repo,
@@ -132,6 +137,7 @@ def run_scenario_workflow(
                 scenario_cost_cap=scenario_cost_cap,
                 prediction_output_path=prediction_output_path,
                 valid_physical_ids=valid_physical_ids,
+                **rt_kwargs,
             )
 
             with SqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
@@ -154,6 +160,11 @@ def run_scenario_workflow(
                         resume = False
 
                 if not resume:
+                    eff_calls = (
+                        int(remaining_calls)
+                        if remaining_calls is not None
+                        else cfg.budget.max_model_calls_per_scenario
+                    )
                     init_state: RunState = {
                         "run_id": run_id,
                         "scenario_id": meta.get("scenario_id", "unknown"),
@@ -161,17 +172,16 @@ def run_scenario_workflow(
                         "feature_version": eff_feature_ver,
                         "phase": "start",
                         "seed_cursor": {"offset": 0, "batch_index": 0},
+                        "current_seed_batches": [],
+                        "current_task_ids": [],
                         "audit_round": 0,
                         "audit_requery_keys": [],
                         "audit_reseed_keys": [],
                         "pending_reseed_requests": [],
                         "audit_history": [],
                         "audit_attack_steps": [],
-                        "remaining_calls": (
-                            int(remaining_calls)
-                            if remaining_calls is not None
-                            else cfg.budget.max_model_calls_per_scenario
-                        ),
+                        "initial_remaining_calls": eff_calls,
+                        "remaining_calls": eff_calls,
                         "budget_run_id": run_id,
                         "trace_steps_done": 0,
                         "max_trace_steps": max_trace_steps,

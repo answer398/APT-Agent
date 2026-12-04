@@ -84,6 +84,8 @@ class ReadOnlyToolExecutor:
         raw_max_bytes: int = 2048,
         trace_config: TraceConfig | None = None,
         feature_version: str = "v1",
+        tool_call_sink: list[dict[str, Any]] | None = None,
+        seq_prefix: str = "",
     ) -> None:
         self._repo = repo
         self._run_store = run_store
@@ -91,12 +93,20 @@ class ReadOnlyToolExecutor:
         self._stage = stage
         self._raw_max_bytes = raw_max_bytes
         self._retriever = CausalRetriever(repo, config=trace_config, feature_version=feature_version)
+        self._tool_call_sink = tool_call_sink
+        self._seq_prefix = seq_prefix
         self._seq = 0
 
     def _make_query_id(self, tool_name: str, params: dict[str, Any]) -> str:
         self._seq += 1
         raw = json.dumps(
-            {"run_id": self._run_id, "seq": self._seq, "tool": tool_name, "params": params},
+            {
+                "run_id": self._run_id,
+                "prefix": self._seq_prefix,
+                "seq": self._seq,
+                "tool": tool_name,
+                "params": params,
+            },
             sort_keys=True,
             default=str,
         )
@@ -395,6 +405,7 @@ class ReadOnlyToolExecutor:
         error: str | None,
         truncated: bool,
     ) -> None:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if self._run_store is not None and self._run_id:
             self._run_store.record_tool_call(
                 query_id=query_id,
@@ -403,7 +414,21 @@ class ReadOnlyToolExecutor:
                 tool_name=tool_name,
                 params=params,
                 returned_ids=returned_ids,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                elapsed_ms=elapsed_ms,
                 error=error,
                 truncated=truncated,
+            )
+        elif self._tool_call_sink is not None and self._run_id:
+            self._tool_call_sink.append(
+                {
+                    "query_id": query_id,
+                    "run_id": self._run_id,
+                    "stage": self._stage,
+                    "tool_name": tool_name,
+                    "params": params,
+                    "returned_ids": returned_ids,
+                    "elapsed_ms": elapsed_ms,
+                    "error": error,
+                    "truncated": truncated,
+                }
             )

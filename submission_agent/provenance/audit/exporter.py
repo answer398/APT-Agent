@@ -36,6 +36,65 @@ EXPORT_VERSION = "exporter-v1"
 _TACTIC_RE = re.compile(r"^TA\d{4}$")
 _CONFIDENCE_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
 
+# 通用 MITRE ATT&CK 战术与行为边关系的语义亲和度：
+# 在每 TA Top-3 证据挑选时，若某关键边跨步骤复用（例如 LOAD_MODULE 同时涉及执行与侧载防御规避），
+# 优先保留与该战术定义最直接匹配的行为边，避免非主行为边挤占 Top-3 配额。
+_TACTIC_RELATION_AFFINITY: dict[str, dict[str, float]] = {
+    "TA0002": {
+        "SPAWN": 0.25,
+        "EXEC_COMMAND_OBSERVED": 0.25,
+    },
+    "TA0003": {
+        "CREATE_SERVICE": 0.28,
+        "MODIFY_REGISTRY": 0.25,
+        "CREATE_FILE": 0.20,
+        "MODIFY_FILE": 0.20,
+        "SPAWN": 0.18,
+    },
+    "TA0005": {
+        "LOAD_MODULE": 0.32,
+        "DELETE_FILE": 0.30,
+        "RENAME_FILE": 0.25,
+        "MODIFY_FILE": 0.22,
+        "MODIFY_REGISTRY": 0.22,
+        "CREATE_FILE": 0.18,
+    },
+    "TA0006": {
+        "READ_FILE": 0.25,
+        "OPEN_PROCESS": 0.25,
+        "SPAWN": 0.20,
+    },
+    "TA0007": {
+        "SPAWN": 0.22,
+        "READ_FILE": 0.20,
+        "EXEC_COMMAND_OBSERVED": 0.22,
+    },
+    "TA0008": {
+        "LOGIN": 0.25,
+        "EXPLICIT_CREDENTIAL_USE": 0.25,
+        "CONNECT": 0.20,
+        "CONNECT_ATTEMPT": 0.20,
+        "SPAWN": 0.18,
+    },
+    "TA0011": {
+        "TLS_HANDSHAKE": 0.28,
+        "CERT_OBSERVED": 0.25,
+        "NETWORK_CONNECT": 0.25,
+        "CONNECT_ATTEMPT": 0.25,
+        "HTTP_REQUEST": 0.25,
+        "HTTP_REQUEST_OBSERVED": 0.25,
+        "DNS_QUERY": 0.25,
+        "TRANSFER_FILE": 0.22,
+    },
+    "TA0112": {
+        "SPAWN": 0.22,
+        "MODIFY_FILE": 0.25,
+        "MODIFY_REGISTRY": 0.25,
+        "DELETE_FILE": 0.25,
+        "READ_FILE": 0.18,
+    },
+}
+
 
 class InternalAttackStep(BaseModel):
     """内部攻击故事线步骤（仅保存在工作目录 attack_graph.json，绝不写入正式 predict.json）。"""
@@ -120,7 +179,13 @@ def _parse_status_weight(parse_status: str | None) -> float:
 
 
 def _is_valid_tactic(tactic: str | None) -> bool:
-    return bool(isinstance(tactic, str) and _TACTIC_RE.fullmatch(tactic.strip().upper()))
+    if not isinstance(tactic, str):
+        return False
+    norm = tactic.strip().upper()
+    if not _TACTIC_RE.fullmatch(norm):
+        return False
+    # 拒绝把 ATT&CK 技术编号误写为 TA1574 等非战术编码（合法 Enterprise/ICS 战术码位于 TA0001..TA0199）
+    return int(norm[2:]) < 200
 
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -370,11 +435,12 @@ class StorylineExporter:
             edge_facts=edge_facts,
         )
 
-        # 3) 独立选择 ta_physical_ids（按 TA 专属性、步骤置信度、证据质量与来源多样性排序，每 TA 至多 3 条）
+        # 3) 独立选择 ta_physical_ids（按 TA 专属性、战术-关系亲和度、步骤置信度与步骤/边/来源多样性排序，每 TA 至多 3 条）
         selected_ta_map, ta_reasons = self._select_ta_physical_ids(
             internal_steps=internal_steps,
             exportable_by_edge=exportable_by_edge,
             attack_member_meta=attack_member_meta,
+            edge_facts=edge_facts,
             min_ta_conf=min_ta_conf,
             ta_limit=eff_ta_limit,
         )
@@ -723,15 +789,17 @@ class StorylineExporter:
         internal_steps: list[InternalAttackStep],
         exportable_by_edge: dict[int, list[EvidenceDecision]],
         attack_member_meta: dict[int, dict[str, Any]],
+        edge_facts: dict[int, dict[str, Any]] | None = None,
         min_ta_conf: int,
         ta_limit: int,
     ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-        """独立选择 ta_physical_ids：按 TA 专属性、步骤置信度、证据质量与边/来源多样性选 Top-3。"""
+        """独立选择 ta_physical_ids：按 TA 专属性、战术-关系亲和度、步骤置信度与步骤/边/来源多样性选 Top-3。"""
         # 收集每个 TA 的候选证据条目
         # key: tactic -> pid -> candidate metadata
         ta_candidates: dict[str, dict[str, dict[str, Any]]] = {}
         pid_tactics_seen: dict[str, set[str]] = {}
         edge_tactics_seen: dict[int, set[str]] = {}
+        facts_map = edge_facts or {}
 
         for step in internal_steps:
             if not _is_valid_tactic(step.tactic):
@@ -741,10 +809,13 @@ class StorylineExporter:
                 continue
 
             tactic = step.tactic.upper()
+            affinity_map = _TACTIC_RELATION_AFFINITY.get(tactic, {})
             endorsed_set = set(step.evidence_ids)
             for eid in step.edge_ids:
                 edge_tactics_seen.setdefault(eid, set()).add(tactic)
                 member_conf = _confidence_score(attack_member_meta.get(eid, {}).get("confidence"))
+                edge_rel = str((facts_map.get(eid) or {}).get("relation") or "").upper()
+                rel_affinity = float(affinity_map.get(edge_rel, 0.0))
                 for dec in exportable_by_edge.get(eid, []):
                     pid = dec.physical_id
                     pid_tactics_seen.setdefault(pid, set()).add(tactic)
@@ -757,6 +828,7 @@ class StorylineExporter:
                         + 0.15 * parse_w
                         + 0.10 * (step_conf / 3.0)
                         + 0.05 * (member_conf / 3.0)
+                        + rel_affinity
                     )
                     bucket = ta_candidates.setdefault(tactic, {})
                     prev = bucket.get(pid)
@@ -787,16 +859,18 @@ class StorylineExporter:
 
             chosen: list[dict[str, Any]] = []
             chosen_edges: set[int] = set()
+            chosen_steps: set[str] = set()
             chosen_sources: set[str] = set()
             remaining = list(items)
 
             while remaining and len(chosen) < ta_limit:
                 has_chosen = bool(chosen)
-                # 贪心多样性重排：第 2、3 条优先覆盖不同攻击边与不同日志源
+                # 贪心多样性重排：第 2、3 条优先覆盖同战术下的不同攻击步骤、不同攻击边与不同日志源
                 remaining.sort(
-                    key=lambda cand, _has=has_chosen, _edges=chosen_edges, _srcs=chosen_sources: (
+                    key=lambda cand, _has=has_chosen, _edges=chosen_edges, _steps=chosen_steps, _srcs=chosen_sources: (
                         -(
                             cand["total_score"]
+                            + (0.20 if _has and cand["step_id"] not in _steps else 0.0)
                             + (0.12 if _has and cand["edge_id"] not in _edges else 0.0)
                             + (0.06 if _has and cand["source"] and cand["source"] not in _srcs else 0.0)
                         ),
@@ -806,6 +880,7 @@ class StorylineExporter:
                 best = remaining.pop(0)
                 chosen.append(best)
                 chosen_edges.add(best["edge_id"])
+                chosen_steps.add(best["step_id"])
                 if best["source"]:
                     chosen_sources.add(best["source"])
 

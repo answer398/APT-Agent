@@ -49,6 +49,53 @@ def validate_prediction_strict(
     return model
 
 
+def _should_upgrade_snapshot(
+    prev: Prediction,
+    new: Prediction,
+    *,
+    new_stop_reason: str = "",
+) -> bool:
+    """二轮只增强已有快照，严禁用无 TA 或审计降级/超时的结果覆盖首轮更可信快照。"""
+    prev_has_ta = bool(prev.ta_physical_ids)
+    prev_has_ids = bool(prev.physical_id_set)
+    new_has_ta = bool(new.ta_physical_ids)
+    new_has_ids = bool(new.physical_id_set)
+
+    if not prev_has_ta and not prev_has_ids:
+        return new_has_ta or new_has_ids
+    if not new_has_ta and not new_has_ids:
+        return False
+    upper_reason = str(new_stop_reason or "").upper()
+    if any(tok in upper_reason for tok in ("AUDIT_MODEL_ERROR", "DEADLINE_REACHED", "MODEL_UNAVAILABLE")):
+        return False
+    if prev_has_ta and not new_has_ta:
+        return False
+    if new_has_ta and not prev_has_ta:
+        return True
+    return (
+        len(new.ta_physical_ids) >= len(prev.ta_physical_ids)
+        and len(new.physical_id_set) >= len(prev.physical_id_set)
+    )
+
+
+def _pass1_has_completed_audit(wf_dir: Path) -> tuple[bool, str]:
+    """检查首轮工作目录是否已完成独立 Audit Agent 核验，并返回 (audited_ok, prev_stop_reason)。"""
+    audit_path = wf_dir / "audit.json"
+    if not audit_path.is_file():
+        return False, ""
+    try:
+        doc = json.loads(audit_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, ""
+    if not isinstance(doc, dict):
+        return False, ""
+    skipped = bool(doc.get("skipped_model", True))
+    calls = int(doc.get("model_calls", 0) or 0)
+    stop = str(doc.get("stop_reason") or "")
+    audited_ok = (not skipped) and calls >= 1 and (not stop.startswith("AUDIT_MODEL_ERROR"))
+    return audited_ok, stop
+
+
 def default_analyze_scenario(
     ctx: ScenarioContext,
     allocation: BudgetAllocation,
@@ -73,6 +120,30 @@ def default_analyze_scenario(
     work_pred_path = wf_dir / "predict.json"
 
     stage_seconds = {"ingest": 0.0, "seed": 0.0, "trace": 0.0, "audit": 0.0}
+
+    # 二轮防护：若首轮已完成独立 Audit，且首轮已跑满 MAX_TRACE_STEPS_REACHED 或二轮剩余时间不足以安全重跑完整 Seed+Trace+Audit（<90s），
+    # 直接保留首轮已审计有效快照，把二轮预算集中留给首轮真正因时间护栏截断或未完成审计的场景。
+    if pass_index >= 2 and work_pred_path.is_file():
+        pass1_audited, pass1_stop = _pass1_has_completed_audit(wf_dir)
+        if pass1_audited and (allocation.wall_limit_seconds < 90.0 or pass1_stop == "MAX_TRACE_STEPS_REACHED"):
+            prev_pred_doc = json.loads(work_pred_path.read_text(encoding="utf-8"))
+            prev_prediction = validate_prediction_strict(prev_pred_doc, valid_ids)
+            ledger = ctx.budget.get_scenario_ledger(ctx.name)
+            return ScenarioResult(
+                scenario=ctx.name,
+                prediction=prev_prediction,
+                model=FIXED_MODEL_NAME,
+                status="PARTIAL",
+                stop_reason="PASS1_AUDITED_PRESERVED",
+                elapsed_seconds=round(time.monotonic() - t_total, 3),
+                stage_seconds=stage_seconds,
+                model_calls=ledger.model_calls,
+                input_tokens=ledger.input_tokens if ledger.usage_complete else (ledger.input_tokens or None),
+                output_tokens=ledger.output_tokens if ledger.usage_complete else (ledger.output_tokens or None),
+                reasoning_tokens=ledger.reasoning_tokens if ledger.usage_complete else (ledger.reasoning_tokens or None),
+                usage_complete=ledger.usage_complete,
+                estimated_cost_cny=ledger.estimated_cost_cny if not ledger.usage_complete else None,
+            )
 
     # 阶段 1 + 阶段 2 确定性规则/特征（首轮建库，二轮直接复用已有事实库）
     if pass_index == 1 or not db_path.is_file():
@@ -113,6 +184,7 @@ def default_analyze_scenario(
         run_id=scenario_run_id,
         config=ctx.config,
         feature_version=ctx.config.detection.feature_version,
+        remaining_calls=allocation.max_model_calls if allocation.max_model_calls > 0 else None,
         scenario_deadline=allocation.deadline_monotonic,
         scenario_cost_cap=allocation.cost_limit_cny,
         prediction_output_path=work_pred_path,
@@ -253,11 +325,13 @@ def run_scenarios(
                         4,
                     )
 
-                # 二轮只增强已有快照：不以空预测覆盖首轮已产出的非空有效快照。
+                # 二轮只增强已有快照：严禁用空预测、无 TA 或审计降级结果覆盖首轮更可信快照。
                 prev_snap = valid_snapshots[ctx.name]
-                prev_has_data = bool(prev_snap.physical_id_set or prev_snap.ta_physical_ids)
-                new_has_data = bool(checked.physical_id_set or checked.ta_physical_ids)
-                if pass_index == 1 or new_has_data or not prev_has_data:
+                if pass_index == 1 or _should_upgrade_snapshot(
+                    prev_snap,
+                    checked,
+                    new_stop_reason=res.stop_reason,
+                ):
                     write_prediction_atomic(ctx.answer_path, checked)
                     valid_snapshots[ctx.name] = checked
                 else:

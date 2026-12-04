@@ -234,14 +234,24 @@ class ExternalRuleEngine:
 
         for raw in doc.get("sigma_rules") or []:
             self._precompile_sels(raw.get("sels") or {})
+            raw_title = str(raw.get("title") or raw["rule_id"])
+            raw_bucket = str(raw.get("bucket") or "")
+            raw_rels = tuple(raw.get("relations") or ())
+            # Sigma file_delete 规则仅应用于 DELETE_FILE，避免误匹配 CREATE_FILE/WRITE_FILE
+            if raw_bucket == "file" and "DELETE_FILE" in raw_rels:
+                t_low = raw_title.lower()
+                if ("deletion" in t_low or "delete" in t_low) and not any(
+                    k in t_low for k in ("creation", "create", "modification", "modify", "write")
+                ):
+                    raw_rels = ("DELETE_FILE",)
             rule = _CompiledSigmaRule(
                 rule_id=str(raw["rule_id"]),
                 src=str(raw.get("src") or "sigma"),
-                title=str(raw.get("title") or raw["rule_id"]),
+                title=raw_title,
                 level=str(raw.get("level") or "medium"),
-                bucket=str(raw.get("bucket") or ""),
+                bucket=raw_bucket,
                 family=str(raw.get("family") or "EXECUTION"),
-                relations=tuple(raw.get("relations") or ()),
+                relations=raw_rels,
                 severity=int(raw.get("severity") or 65),
                 tactics=tuple(raw.get("tactics") or ()),
                 techs=tuple(raw.get("techs") or ()),

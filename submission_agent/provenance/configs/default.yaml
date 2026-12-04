@@ -25,7 +25,7 @@ detection:
   group_representative_limit: 3
   signature_representative_limit: 2
   domain_rarity_quota_fraction: 0.5
-  rule_frequency_pivot: 20
+  rule_frequency_pivot: 6
   weights:
     rule: 0.4
     rarity: 0.3
@@ -34,7 +34,8 @@ detection:
 seed:
   batch_size: 8
   max_context_rounds: 2
-  max_active_graphs: 16
+  max_active_graphs: 6
+  max_concurrency: 4
 
 trace:
   initial_depth: 3
@@ -44,15 +45,17 @@ trace:
   weak_window_seconds: 300
   max_tasks: 200
   stagnation_rounds: 2
-  core_graph_depth_quota: 4
+  core_graph_depth_quota: 8
+  max_concurrency: 4
 
 audit:
-  max_feedback_rounds: 2
+  max_feedback_rounds: 1
   raw_max_bytes: 4194304
   max_evidence_per_edge: 1000
   max_coverage_candidates: 5000
-  graphs_per_batch: 12
+  graphs_per_batch: 8
   max_batches_per_round: 6
+  max_concurrency: 4
 
 export:
   ta_evidence_limit: 3
@@ -60,6 +63,7 @@ export:
   max_physical_ids_per_edge: 5
   include_corroborating_evidence: true
   corroborating_max_per_edge: 2
+  enable_llm_ta_tagger: true
 
 budget:
   global_hard_cost_cny: 20.0
@@ -69,6 +73,13 @@ budget:
   second_pass_fraction: 0.15
   max_model_calls_per_scenario: 40
   graph_recursion_limit: 1500
+  seed_time_fraction: 0.25
+  trace_time_fraction: 0.50
+  audit_time_fraction: 0.25
+  min_audit_reserve_seconds: 34.0
+  max_audit_reserve_fraction: 0.28
+  min_call_headroom_seconds: 16.0
+  audit_reserved_calls: 4
 
 model:
   name: glm-5.3-flash
@@ -76,5 +87,7 @@ model:
   input_cny_per_million: 0.8
   output_cny_per_million: 2.8
   temperature: 0
-  timeout_seconds: 60
-  retries: 1
+  timeout_seconds: 90
+  retries: 2
+  backoff_base_seconds: 1.0
+  backoff_max_seconds: 12.0

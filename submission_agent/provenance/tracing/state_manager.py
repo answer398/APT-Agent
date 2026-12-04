@@ -19,6 +19,30 @@ VALID_MEMBER_ROLES = frozenset({"ATTACK", "CONTEXT", "DEFER", "REJECT"})
 VALID_DIRECTIONS = frozenset({"backward", "forward", "both"})
 VALID_CONFIDENCES = frozenset({"HIGH", "MEDIUM", "LOW"})
 VALID_STRENGTHS = frozenset({"STRONG", "MEDIUM", "WEAK"})
+_LONG_LIVED_HOST_PROCS = frozenset(
+    {
+        "explorer.exe",
+        "svchost.exe",
+        "services.exe",
+        "systemd",
+        "login",
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "sshd",
+        "sshd-session",
+        "outlook.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "winlogon.exe",
+        "lsass.exe",
+        "csrss.exe",
+        "smss.exe",
+        "init",
+    }
+)
 
 
 class MemberDecisionInput(BaseModel):
@@ -116,14 +140,20 @@ class TraceStateManager:
         """崩溃恢复：将未提交的 RUNNING 任务重置为 PENDING，已提交的标记为 DONE。"""
         return self._run_store.recover_interrupted_tasks(self._run_id)
 
-    def pop_next_task(self) -> dict[str, Any] | None:
-        """分层公平调度弹出下一条待执行任务（保障 Audit REQUERY 高优通道与核心链深挖配额）。"""
-        return self._run_store.pop_next_trace_task(
+    def pop_next_tasks(self, limit: int = 1) -> list[dict[str, Any]]:
+        """分层公平调度一次性弹出至多 limit 条互不相同 graph_id 的待执行任务。"""
+        return self._run_store.pop_next_trace_tasks(
             self._run_id,
+            limit=limit,
             max_total_tasks=self._config.max_tasks,
             max_tasks_per_graph=self._max_tasks_per_graph,
             core_graph_depth_quota=self._config.core_graph_depth_quota,
         )
+
+    def pop_next_task(self) -> dict[str, Any] | None:
+        """分层公平调度弹出下一条待执行任务（保障 Audit REQUERY 高优通道与核心链深挖配额）。"""
+        tasks = self.pop_next_tasks(limit=1)
+        return tasks[0] if tasks else None
 
     def fail_task(self, task_id: int, *, reason: str = "") -> None:
         self._run_store.fail_trace_task(task_id, reason=reason)
@@ -353,6 +383,23 @@ class TraceStateManager:
                 }
             )
 
+        # 预查子图已有非 TERMINATE 的 ATTACK 边，避免未证实的 DEFER 噪声种子盲目展开整段用户登录会话
+        existing_members_preview = self._run_store.list_graph_members(canon_gid)
+        existing_attack_eids_pre = [
+            int(m["edge_id"]) for m in existing_members_preview if str(m["role"]) == "ATTACK"
+        ]
+        missing_att_meta = [e for e in existing_attack_eids_pre if e not in edges_map]
+        if missing_att_meta:
+            edges_map.update(self._repo.get_edges_batch(missing_att_meta, include_evidence=False))
+        has_confirmed_non_term_attack = any(
+            str((edges_map.get(eid) or {}).get("relation") or "") != "TERMINATE"
+            for eid in existing_attack_eids_pre
+        ) or any(
+            str(m["role"]) == "ATTACK"
+            and str((edges_map.get(int(m["edge_id"])) or {}).get("relation") or "") != "TERMINATE"
+            for m in valid_members
+        )
+
         # 校验下一步检索任务（防止无限循环、超深度与非法模板）
         valid_tasks: list[dict[str, Any]] = []
         rejected_tasks: list[dict[str, Any]] = []
@@ -378,11 +425,53 @@ class TraceStateManager:
                     {"anchor": nt.anchor_edge_id, "reason": f"超过最大深度 ({eff_depth} > {self._config.max_depth})"}
                 )
                 continue
-            prio = float(nt.priority) if nt.priority is not None else max(10.0, round(parent_priority * 0.92, 2))
+            anchor_rel = str((edges_map.get(nt.anchor_edge_id) or {}).get("relation") or "")
+            eff_direction = nt.direction
+            # 通用会话时序语义校正：仅当子图已存在至少一条已确认的非 TERMINATE 攻击边时，
+            # LOGIN 才是已确认失陷会话的起始边界，将误写的 backward SESSION_ACTIVITY 自动纠正为 forward，
+            # 既避免 0 候选空转触发停滞，也防止未证实的 DEFER 噪声种子盲目展开无关开发会话。
+            if (
+                has_confirmed_non_term_attack
+                and nt.template == "SESSION_ACTIVITY"
+                and anchor_rel == "LOGIN"
+                and eff_direction == "backward"
+            ):
+                eff_direction = "forward"
+
+            if nt.priority is not None:
+                prio = float(nt.priority)
+            else:
+                base_prio = max(10.0, round(parent_priority * 0.92, 2))
+                # 通用高信息增益溯源优先加权：
+                # 1) 正向展开交互登录或交互式 Shell（bash/sh/cmd/powershell）内的同会话命令
+                # 2) 回溯可疑读取文件或加载模块的写入/投递链（FILE_HISTORY backward on READ_FILE/LOAD_MODULE）
+                anchor_ed = edges_map.get(nt.anchor_edge_id) or {}
+                is_shell_forward = False
+                if eff_direction == "forward" and nt.template in ("SESSION_ACTIVITY", "PROCESS_HISTORY") and anchor_rel == "SPAWN":
+                    obj_id = anchor_ed.get("object_id")
+                    obj_ent = self._repo.get_entity(int(obj_id)) if obj_id is not None else None
+                    obj_base = (
+                        ((obj_ent.get("display_name") or obj_ent.get("canonical_key") or "") if obj_ent else "")
+                        .replace("\\", "/")
+                        .rsplit("/", 1)[-1]
+                        .lower()
+                    )
+                    if obj_base in ("bash", "sh", "dash", "zsh", "cmd.exe", "powershell.exe", "pwsh.exe"):
+                        is_shell_forward = True
+                if (
+                    (eff_direction == "forward" and nt.template == "SESSION_ACTIVITY" and anchor_rel == "LOGIN")
+                    or is_shell_forward
+                ):
+                    base_prio = min(99.0, round(base_prio + 4.5, 2))
+                elif nt.template == "FILE_HISTORY" and eff_direction == "backward" and anchor_rel == "READ_FILE":
+                    base_prio = min(99.0, round(base_prio + 5.0, 2))
+                elif nt.template == "FILE_HISTORY" and eff_direction == "backward" and anchor_rel == "LOAD_MODULE":
+                    base_prio = min(99.0, round(base_prio + 3.5, 2))
+                prio = base_prio
             valid_tasks.append(
                 {
                     "anchor_edge_id": nt.anchor_edge_id,
-                    "direction": nt.direction,
+                    "direction": eff_direction,
                     "template": nt.template,
                     "entity_id": nt.entity_id,
                     "time_start_us": nt.time_start_us,
@@ -414,15 +503,23 @@ class TraceStateManager:
                 and str(seed_member["role"]) == "DEFER"
                 and seed_eid not in explicit_member_eids
             ):
-                attack_eids_after = {
-                    eid for eid, m in existing_members_map.items() if str(m["role"]) == "ATTACK"
-                } | {int(m["edge_id"]) for m in valid_members if str(m["role"]) == "ATTACK"}
+                # 仅非 TERMINATE 的已确认 ATTACK 边才构成对 DEFER 种子的有效因果证实
+                # （进程自身退出 TERMINATE 属于任何良性进程的必然生命周期，绝不可单独证实未确认种子为攻击）。
+                corroborating_attack_eids = {
+                    eid
+                    for eid in (
+                        {eid for eid, m in existing_members_map.items() if str(m["role"]) == "ATTACK"}
+                        | {int(m["edge_id"]) for m in valid_members if str(m["role"]) == "ATTACK"}
+                    )
+                    if eid != seed_eid
+                    and str((edges_map.get(eid) or {}).get("relation") or "") != "TERMINATE"
+                }
                 all_graph_links = [*self._run_store.list_causal_links(canon_gid), *valid_links]
                 corroborated = any(
                     str(lk.get("strength", "")).upper() in ("STRONG", "MEDIUM")
                     and (
-                        (int(lk["from_edge_id"]) == seed_eid and int(lk["to_edge_id"]) in attack_eids_after)
-                        or (int(lk["to_edge_id"]) == seed_eid and int(lk["from_edge_id"]) in attack_eids_after)
+                        (int(lk["from_edge_id"]) == seed_eid and int(lk["to_edge_id"]) in corroborating_attack_eids)
+                        or (int(lk["to_edge_id"]) == seed_eid and int(lk["from_edge_id"]) in corroborating_attack_eids)
                     )
                     for lk in all_graph_links
                 )
@@ -435,6 +532,87 @@ class TraceStateManager:
                             "reason": "[trace-corroborated] SUSPICIOUS 种子经有效因果链与已确认攻击边关联证实",
                         }
                     )
+
+            # 通用进程生命周期闭环补全：当一个非长驻系统/壳进程的 SPAWN 边已被确认为 ATTACK，
+            # 同一精确进程实例（entity_id）的自身 TERMINATE 边属于同一执行步骤的退出边界，自动挂载并建因果边，
+            # 避免为每个短命攻击子进程额外消耗整轮 LLM 跳数（若后续审计整图剔除误报，会一并移除）。
+            existing_or_new_eids = set(existing_members_map.keys()) | {int(m["edge_id"]) for m in valid_members}
+            leaf_closed_spawn_eids: set[int] = set()
+            spawn_attack_items = [
+                m
+                for m in list(valid_members)
+                if str(m["role"]) == "ATTACK"
+                and edges_map.get(int(m["edge_id"]), {}).get("relation") == "SPAWN"
+            ]
+            if spawn_attack_items:
+                child_ids = sorted(
+                    {int(edges_map[int(m["edge_id"])]["object_id"]) for m in spawn_attack_items}
+                )
+                child_ents = self._repo.get_entities_batch(child_ids)
+                for m in spawn_attack_items:
+                    spawn_eid = int(m["edge_id"])
+                    spawn_ed = edges_map[spawn_eid]
+                    child_id = int(spawn_ed["object_id"])
+                    cent = child_ents.get(child_id)
+                    if cent is None or cent.get("type") != "PROCESS":
+                        continue
+                    cbase = (
+                        (cent.get("display_name") or cent.get("canonical_key") or "")
+                        .replace("\\", "/")
+                        .rsplit("/", 1)[-1]
+                        .lower()
+                    )
+                    if cbase in _LONG_LIVED_HOST_PROCS:
+                        continue
+                    out_edges = self._repo.find_by_subject(child_id, limit=4)["items"]
+                    terms = [ted for ted in out_edges if ted.get("relation") == "TERMINATE"]
+                    non_terms = [ted for ted in out_edges if ted.get("relation") != "TERMINATE"]
+                    attached_term = False
+                    for ted in terms[:2]:
+                        teid = int(ted["edge_id"])
+                        if teid in existing_or_new_eids:
+                            attached_term = True
+                            continue
+                        # 时序检查：退出不早于启动
+                        s_ts = spawn_ed.get("start_us")
+                        t_ts = ted.get("start_us")
+                        if s_ts is not None and t_ts is not None and int(t_ts) + DEFAULT_ORDER_TOLERANCE_US < int(s_ts):
+                            continue
+                        existing_or_new_eids.add(teid)
+                        attached_term = True
+                        valid_members.append(
+                            {
+                                "edge_id": teid,
+                                "role": "ATTACK",
+                                "confidence": str(m.get("confidence") or "MEDIUM"),
+                                "reason": f"[lifecycle-close] 已确认攻击进程实例 (entity_id={child_id}) 的退出边界",
+                            }
+                        )
+                        sp_pids = [ev["physical_id"] for ev in (spawn_ed.get("evidence") or [])[:2]]
+                        valid_links.append(
+                            {
+                                "from_edge_id": spawn_eid,
+                                "to_edge_id": teid,
+                                "link_type": "PROCESS_LIFECYCLE",
+                                "strength": "STRONG",
+                                "evidence_ids": sp_pids,
+                                "reason": f"同一精确攻击进程实例 (entity_id={child_id}) 的启动与退出生命周期闭环",
+                            }
+                        )
+                    # 若该叶进程除了已挂载的 TERMINATE 外无任何其他出边，关闭其待执行的冗余 forward 任务
+                    if attached_term and not non_terms:
+                        leaf_closed_spawn_eids.add(spawn_eid)
+
+            if leaf_closed_spawn_eids:
+                valid_tasks = [
+                    vt
+                    for vt in valid_tasks
+                    if not (
+                        int(vt["anchor_edge_id"]) in leaf_closed_spawn_eids
+                        and str(vt["direction"]) == "forward"
+                        and str(vt.get("template") or "AUTO") in ("AUTO", "PROCESS_HISTORY")
+                    )
+                ]
 
         commit_res = self._run_store.commit_trace_step(
             run_id=self._run_id,
@@ -451,6 +629,16 @@ class TraceStateManager:
             stagnation_limit=self._config.stagnation_rounds,
             operation_key=op_key,
         )
+
+        if graph_row is not None and leaf_closed_spawn_eids:
+            for pt in self._run_store.list_trace_tasks(self._run_id, status="PENDING"):
+                if (
+                    int(pt["graph_id"]) == canon_gid
+                    and int(pt["anchor_edge_id"]) in leaf_closed_spawn_eids
+                    and str(pt["direction"]) == "forward"
+                    and str(pt.get("task_source") or "trace") != "audit_requery"
+                ):
+                    self._run_store.mark_trace_task_done(int(pt["task_id"]))
 
         return CommitStepResult(
             idempotent_replay=commit_res["idempotent_replay"],
@@ -480,6 +668,7 @@ class TraceStateManager:
         attack_eids: list[int] = []
         context_eids: list[int] = []
         defer_eids: list[int] = []
+        reject_eids: list[int] = []
         for m in members:
             r = str(m["role"])
             role_counts[r] = role_counts.get(r, 0) + 1
@@ -489,6 +678,8 @@ class TraceStateManager:
                 context_eids.append(int(m["edge_id"]))
             elif r == "DEFER":
                 defer_eids.append(int(m["edge_id"]))
+            elif r == "REJECT":
+                reject_eids.append(int(m["edge_id"]))
         return {
             "graph_id": canon_gid,
             "seed_edge_id": graph["seed_edge_id"],
@@ -502,25 +693,33 @@ class TraceStateManager:
             "attack_edge_ids": attack_eids,
             "context_edge_ids": context_eids,
             "defer_edge_ids": defer_eids,
+            "reject_edge_ids": reject_eids,
             "causal_link_count": len(links),
             "causal_links": links[:30],
             "open_questions": graph["open_questions"],
         }
 
     def find_merge_proposals(self) -> list[MergeProposal]:
-        """发现共享明确 ATTACK 原子边的子图合并提案（单纯共享主机/用户/公网IP/DLL 不合并）。"""
+        """发现共享明确 ATTACK 原子边（或某子图 seed_edge_id 已被另一子图确认为 ATTACK 成员）的合并提案。
+
+        严格基于精确原子边 ID 交集，绝不因单纯共享主机/用户/公网IP/DLL 合并。
+        """
         graphs = self._run_store.list_graphs(self._run_id, statuses=["ACTIVE", "QUIESCENT", "BUDGET_EXHAUSTED"])
-        edge_to_graphs: dict[int, list[int]] = {}
+        edge_to_attack_graphs: dict[int, list[int]] = {}
+        seed_to_graphs: dict[int, list[int]] = {}
         for g in graphs:
             gid = int(g["graph_id"])
+            seed_to_graphs.setdefault(int(g["seed_edge_id"]), []).append(gid)
             attack_members = self._run_store.list_graph_members(gid, roles=["ATTACK"])
             for m in attack_members:
                 eid = int(m["edge_id"])
-                edge_to_graphs.setdefault(eid, []).append(gid)
+                edge_to_attack_graphs.setdefault(eid, []).append(gid)
 
         pair_shared: dict[tuple[int, int], list[int]] = {}
-        for eid, gids in edge_to_graphs.items():
-            uniq = sorted(set(gids))
+        for eid, gids in edge_to_attack_graphs.items():
+            # 若其他子图的 seed_edge_id 已被本子图确认为 ATTACK 边，也属于精确同一原子边重叠
+            all_overlapping = set(gids) | set(seed_to_graphs.get(eid, ()))
+            uniq = sorted(all_overlapping)
             if len(uniq) < 2:
                 continue
             target = uniq[0]
@@ -533,8 +732,8 @@ class TraceStateManager:
                 MergeProposal(
                     source_graph_id=src,
                     target_graph_id=dst,
-                    shared_attack_edge_ids=sorted(shared_eids),
-                    reason=f"两个子图共享 {len(shared_eids)} 条已确认攻击原子边 ({sorted(shared_eids)[:5]})",
+                    shared_attack_edge_ids=sorted(set(shared_eids)),
+                    reason=f"两个子图共享 {len(set(shared_eids))} 条已确认攻击原子边 ({sorted(set(shared_eids))[:5]})",
                 )
             )
         return proposals

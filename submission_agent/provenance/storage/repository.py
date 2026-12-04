@@ -367,6 +367,39 @@ class ProvenanceRepository:
                 }
         return result
 
+    def get_edge_prevalence_batch(
+        self,
+        edge_ids: list[int],
+        *,
+        feature_version: str = "v1",
+    ) -> dict[int, dict[str, int]]:
+        """批量读取 edge_features 中的全网行为蔓延度（sig_host_spread / global_sig_count）。"""
+        unique_ids = sorted({int(e) for e in edge_ids})
+        if not unique_ids:
+            return {}
+        result: dict[int, dict[str, int]] = {}
+        chunk_size = 400
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            ph = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT edge_id, "
+                f"       json_extract(feature_json, '$.sig_host_spread') AS host_spread, "
+                f"       json_extract(feature_json, '$.global_sig_count') AS global_cnt, "
+                f"       json_extract(feature_json, '$.sig_count') AS sig_cnt "
+                f"FROM edge_features WHERE feature_version = ? AND edge_id IN ({ph});",
+                [feature_version, *chunk],
+            ).fetchall()
+            for r in rows:
+                hs = r["host_spread"]
+                gc = r["global_cnt"]
+                sc = r["sig_cnt"]
+                result[int(r["edge_id"])] = {
+                    "host_spread": int(hs) if hs is not None else 1,
+                    "global_count": int(gc) if gc is not None else (int(sc) if sc is not None else 1),
+                }
+        return result
+
     def get_evidence(
         self,
         edge_id: int,

@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from submission_agent.provenance.agents.model_client import ModelClient
+from submission_agent.provenance.agents.model_client import ModelClient, is_fatal_stop_error
 from submission_agent.provenance.config import FIXED_MODEL_NAME, AppConfig, load_config
 from submission_agent.provenance.detection.ranking import SeedCandidate, rank_seed_candidates
 from submission_agent.provenance.storage.repository import ProvenanceRepository
@@ -165,6 +166,10 @@ def _format_candidate_for_prompt(c: SeedCandidate) -> dict[str, Any]:
         },
         "rule_ids": c.rule_ids,
         "signature": c.signature,
+        "fleet_prevalence": {
+            "host_spread": c.sig_host_spread,
+            "global_count": c.global_sig_count,
+        },
         "group_id": c.group_id,
         "group_occurrences": c.group_occurrence_count,
         "evidence_count": c.evidence_count,
@@ -206,8 +211,33 @@ def _validate_batch_decisions(
     return valid_map, errors
 
 
+@dataclass
+class SeedBatchEvalResult:
+    """单个候选批次的纯只读研判结果（在工作线程安全产出，交由主线程按序提交 RunStore）。"""
+
+    batch_index: int
+    candidates: list[SeedCandidate]
+    decisions: list[SeedDecisionItem] = field(default_factory=list)
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    model_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_cny: float = 0.0
+    usage_complete: bool = True
+    context_tool_calls: int = 0
+    warnings: list[str] = field(default_factory=list)
+    stop_err: str | None = None
+    is_fatal_stop: bool = False
+    idempotent_replay: bool = False
+
+
+def make_seed_batch_op_key(batch_index: int, edge_ids: list[int]) -> str:
+    return f"seed:batch:{batch_index}:{','.join(str(int(eid)) for eid in edge_ids)}"
+
+
 class SeedAgent:
-    """攻击种子研判 Agent：分批调用固定模型，支持受限上下文补查并将决策写入 run.sqlite。"""
+    """攻击种子研判 Agent：支持多批次受控并发研判、受限上下文补查与主线程按序写入 run.sqlite。"""
 
     def __init__(
         self,
@@ -244,7 +274,7 @@ class SeedAgent:
         context_bundle: list[dict[str, Any]],
         allowed_support_ids: set[int],
         round_idx: int,
-        summary: SeedRunSummary,
+        batch_result: SeedBatchEvalResult,
         scenario_deadline: float | None = None,
         scenario_cost_cap: float | None = None,
     ) -> tuple[dict[int, SeedDecisionItem], bool, str | None]:
@@ -262,38 +292,35 @@ class SeedAgent:
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ]
 
-        # 输出上限：每条候选预留 ~160 tokens（含 reasoning 空间），并设合理上下界
-        max_tokens = max(1024, min(4096, len(candidates) * 220 + 512))
-
         for attempt in range(2):
             resp = self._client.complete_json(
                 scenario=self._scenario_id,
                 messages=messages,
-                max_tokens=max_tokens,
+                max_tokens=None,
                 reasoning_effort=self._config.model.reasoning_effort,
                 schema=SeedBatchOutput,
                 scenario_deadline=scenario_deadline,
                 scenario_cost_cap=scenario_cost_cap,
             )
-            summary.model_calls += int(resp.usage.api_calls)
+            batch_result.model_calls += int(resp.usage.api_calls)
             if resp.usage.prompt_tokens is not None:
-                summary.prompt_tokens += resp.usage.prompt_tokens
+                batch_result.prompt_tokens += resp.usage.prompt_tokens
             if resp.usage.completion_tokens is not None:
-                summary.completion_tokens += resp.usage.completion_tokens
+                batch_result.completion_tokens += resp.usage.completion_tokens
             if resp.usage.reasoning_tokens is not None:
-                summary.reasoning_tokens += resp.usage.reasoning_tokens
-            summary.cost_cny = round(summary.cost_cny + resp.usage.cost_cny, 6)
+                batch_result.reasoning_tokens += resp.usage.reasoning_tokens
+            batch_result.cost_cny = round(batch_result.cost_cny + resp.usage.cost_cny, 6)
             if not resp.usage.usage_complete:
-                summary.usage_complete = False
+                batch_result.usage_complete = False
 
             if not resp.ok or resp.parsed is None:
                 err_msg = resp.error or "模型调用失败"
                 if (
-                    "预算" in err_msg
-                    or "时间不足" in err_msg
-                    or "不可用" in err_msg
+                    is_fatal_stop_error(err_msg)
                     or "Timeout" in err_msg
                     or "timed out" in err_msg
+                    or "429" in err_msg
+                    or "RateLimit" in err_msg
                 ):
                     return {}, False, err_msg
                 if attempt == 0:
@@ -333,23 +360,24 @@ class SeedAgent:
                 )
             else:
                 # 保留已合法的决策，其余由调用方降级为 UNCERTAIN
-                summary.warnings.append(f"批次校验修复后仍存在问题: {'; '.join(val_errors)}")
+                batch_result.warnings.append(f"批次校验修复后仍存在问题: {'; '.join(val_errors)}")
                 return valid_map, True, "; ".join(val_errors)
 
         return {}, False, "未知错误"
 
-    def evaluate_batch(
+    def evaluate_batch_readonly(
         self,
         candidates: list[SeedCandidate],
         *,
         batch_index: int,
-        summary: SeedRunSummary,
+        db_path: Path | None = None,
         scenario_deadline: float | None = None,
         scenario_cost_cap: float | None = None,
-    ) -> tuple[list[SeedDecisionItem], str | None]:
-        """研判单个候选批次，支持最多 max_context_rounds 轮受限上下文补查。"""
+    ) -> SeedBatchEvalResult:
+        """纯只读 + 线程安全的单批候选研判（工作线程绝不写入 RunStore）。"""
+        result = SeedBatchEvalResult(batch_index=batch_index, candidates=list(candidates))
         if not candidates:
-            return [], None
+            return result
 
         cand_by_id = {c.edge_id: c for c in candidates}
         allowed_support_ids: set[int] = set(cand_by_id.keys())
@@ -358,106 +386,171 @@ class SeedAgent:
                 mid = member.get("edge_id")
                 if isinstance(mid, int):
                     allowed_support_ids.add(mid)
+
         final_decisions: dict[int, SeedDecisionItem] = {}
         pending: list[SeedCandidate] = list(candidates)
         context_bundle: list[dict[str, Any]] = []
         stop_err: str | None = None
-
         max_rounds = self._config.seed.max_context_rounds
-        for r_idx in range(max_rounds + 1):
-            if not pending:
-                break
-            dec_map, ok, err = self._call_model_with_repair(
-                candidates=pending,
-                context_bundle=context_bundle,
-                allowed_support_ids=allowed_support_ids,
-                round_idx=r_idx,
-                summary=summary,
-                scenario_deadline=scenario_deadline,
-                scenario_cost_cap=scenario_cost_cap,
-            )
-            if not ok:
-                stop_err = err
-                # 预算耗尽或模型失败时，不将未研判候选默认为正常
+
+        worker_repo: ProvenanceRepository | None = None
+        worker_tools: ReadOnlyToolExecutor | None = None
+
+        def _get_tools() -> ReadOnlyToolExecutor:
+            nonlocal worker_repo, worker_tools
+            if worker_tools is None:
+                if db_path is not None:
+                    worker_repo = ProvenanceRepository(
+                        db_path,
+                        busy_timeout_ms=self._config.storage.busy_timeout_ms,
+                    )
+                    target_repo = worker_repo
+                else:
+                    target_repo = self._repo
+                worker_tools = ReadOnlyToolExecutor(
+                    target_repo,
+                    run_store=None,
+                    run_id=self._run_id,
+                    stage="seed",
+                    tool_call_sink=result.tool_calls,
+                    seq_prefix=f"b{batch_index}",
+                )
+            return worker_tools
+
+        try:
+            for r_idx in range(max_rounds + 1):
+                if not pending:
+                    break
+                dec_map, ok, err = self._call_model_with_repair(
+                    candidates=pending,
+                    context_bundle=context_bundle,
+                    allowed_support_ids=allowed_support_ids,
+                    round_idx=r_idx,
+                    batch_result=result,
+                    scenario_deadline=scenario_deadline,
+                    scenario_cost_cap=scenario_cost_cap,
+                )
+                if not ok:
+                    stop_err = err
+                    # 预算耗尽或单批 429/超时失败时，不将未研判候选默认为正常（单批降级为 UNCERTAIN）
+                    for c in pending:
+                        if c.edge_id not in final_decisions:
+                            final_decisions[c.edge_id] = SeedDecisionItem(
+                                edge_id=c.edge_id,
+                                verdict="UNCERTAIN",
+                                confidence="LOW",
+                                reason=f"模型研判未完成（{err}），保留低优先级待核查",
+                                support_edge_ids=[],
+                                hypothesis="工具高风险候选，待后续预算或审计复核",
+                                questions=["该候选行为的上下文与原始证据是什么？"],
+                            )
+                    break
+
+                next_pending: list[SeedCandidate] = []
+                next_context_bundle: list[dict[str, Any]] = []
+                tools_used_this_round = 0
+
                 for c in pending:
-                    if c.edge_id not in final_decisions:
+                    dec = dec_map.get(c.edge_id)
+                    if dec is None:
                         final_decisions[c.edge_id] = SeedDecisionItem(
                             edge_id=c.edge_id,
                             verdict="UNCERTAIN",
                             confidence="LOW",
-                            reason=f"模型研判未完成（{err}），保留低优先级待核查",
+                            reason="模型输出遗漏或校验未通过，不默认正常，保留低优先级待查",
                             support_edge_ids=[],
-                            hypothesis="工具高风险候选，待后续预算或审计复核",
-                            questions=["该候选行为的上下文与原始证据是什么？"],
+                            hypothesis=None,
+                            questions=["该行为是否与攻击链相关？"],
                         )
-                break
+                        continue
 
-            next_pending: list[SeedCandidate] = []
-            next_context_bundle: list[dict[str, Any]] = []
-            tools_used_this_round = 0
-
-            for c in pending:
-                dec = dec_map.get(c.edge_id)
-                if dec is None:
-                    final_decisions[c.edge_id] = SeedDecisionItem(
-                        edge_id=c.edge_id,
-                        verdict="UNCERTAIN",
-                        confidence="LOW",
-                        reason="模型输出遗漏或校验未通过，不默认正常，保留低优先级待查",
-                        support_edge_ids=[],
-                        hypothesis=None,
-                        questions=["该行为是否与攻击链相关？"],
-                    )
-                    continue
-
-                if dec.verdict == "NEED_CONTEXT" and r_idx < max_rounds and dec.context_queries:
-                    next_pending.append(c)
-                    for cq in dec.context_queries[:2]:
-                        if tools_used_this_round >= 6:
-                            break
-                        res, new_eids = self._tools.execute(
-                            cq.tool,
-                            cq.params,
-                            allowed_tools=ALLOWED_SEED_TOOLS,
+                    if dec.verdict == "NEED_CONTEXT" and r_idx < max_rounds and dec.context_queries:
+                        next_pending.append(c)
+                        tools_exec = _get_tools()
+                        for cq in dec.context_queries[:2]:
+                            if tools_used_this_round >= 6:
+                                break
+                            res, new_eids = tools_exec.execute(
+                                cq.tool,
+                                cq.params,
+                                allowed_tools=ALLOWED_SEED_TOOLS,
+                            )
+                            tools_used_this_round += 1
+                            result.context_tool_calls += 1
+                            allowed_support_ids.update(new_eids)
+                            next_context_bundle.append(
+                                {
+                                    "for_edge_id": c.edge_id,
+                                    "tool": cq.tool,
+                                    "params": cq.params,
+                                    "result": res,
+                                }
+                            )
+                    elif dec.verdict == "NEED_CONTEXT":
+                        final_decisions[c.edge_id] = SeedDecisionItem(
+                            edge_id=c.edge_id,
+                            verdict="UNCERTAIN",
+                            confidence="LOW",
+                            reason=f"{dec.reason}（已达上下文补查上限，保留低优先级）",
+                            support_edge_ids=dec.support_edge_ids,
+                            hypothesis=dec.hypothesis or "上下文仍不足，需进一步溯源确认",
+                            questions=dec.questions or ["补充该行为前后关联进程/文件/网络上下文"],
                         )
-                        tools_used_this_round += 1
-                        summary.context_tool_calls += 1
-                        allowed_support_ids.update(new_eids)
-                        next_context_bundle.append(
-                            {
-                                "for_edge_id": c.edge_id,
-                                "tool": cq.tool,
-                                "params": cq.params,
-                                "result": res,
-                            }
-                        )
-                elif dec.verdict == "NEED_CONTEXT":
-                    # 已达最大补查轮次或未提出有效查询，转为低优先级 UNCERTAIN
-                    final_decisions[c.edge_id] = SeedDecisionItem(
-                        edge_id=c.edge_id,
-                        verdict="UNCERTAIN",
-                        confidence="LOW",
-                        reason=f"{dec.reason}（已达上下文补查上限，保留低优先级）",
-                        support_edge_ids=dec.support_edge_ids,
-                        hypothesis=dec.hypothesis or "上下文仍不足，需进一步溯源确认",
-                        questions=dec.questions or ["补充该行为前后关联进程/文件/网络上下文"],
-                    )
-                else:
-                    final_decisions[c.edge_id] = dec
+                    else:
+                        final_decisions[c.edge_id] = dec
 
-            pending = next_pending
-            context_bundle = next_context_bundle
+                pending = next_pending
+                context_bundle = next_context_bundle
+        finally:
+            if worker_repo is not None:
+                worker_repo.close()
 
-        ordered_decisions = [final_decisions[c.edge_id] for c in candidates if c.edge_id in final_decisions]
+        result.decisions = [final_decisions[c.edge_id] for c in candidates if c.edge_id in final_decisions]
+        result.stop_err = stop_err
+        result.is_fatal_stop = is_fatal_stop_error(stop_err)
+        return result
 
-        # 写入 decisions 审计日志与 seeds / trace_tasks 表
-        op_key = f"seed:batch:{batch_index}:{','.join(str(c.edge_id) for c in candidates)}"
+    def commit_batch_result(
+        self,
+        result: SeedBatchEvalResult,
+        summary: SeedRunSummary,
+        *,
+        trace_allow_eids: set[int] | None = None,
+    ) -> tuple[list[SeedDecisionItem], str | None]:
+        """主线程单写入者：按批次原顺序提交 tool_calls、decisions、seeds 与初始 trace_tasks。"""
+        if not result.candidates:
+            return [], result.stop_err
+
+        for tc in result.tool_calls:
+            self._run_store.record_tool_call(**tc)
+
+        summary.model_calls += result.model_calls
+        summary.prompt_tokens += result.prompt_tokens
+        summary.completion_tokens += result.completion_tokens
+        summary.reasoning_tokens += result.reasoning_tokens
+        summary.cost_cny = round(summary.cost_cny + result.cost_cny, 6)
+        if not result.usage_complete:
+            summary.usage_complete = False
+        summary.context_tool_calls += result.context_tool_calls
+        if result.warnings:
+            summary.warnings.extend(result.warnings)
+
+        if result.idempotent_replay:
+            return [], None
+
+        cand_by_id = {c.edge_id: c for c in result.candidates}
+        ordered_decisions = list(result.decisions)
+
+        op_key = make_seed_batch_op_key(result.batch_index, [c.edge_id for c in result.candidates])
+        if self._run_store.has_decision_operation(self._run_id, op_key) is not None:
+            return ordered_decisions, result.stop_err
+
         decision_id = self._run_store.record_decision(
             run_id=self._run_id,
             stage="seed",
             model=FIXED_MODEL_NAME,
             prompt_version=self._prompt_version,
-            input_refs={"edge_ids": [c.edge_id for c in candidates]},
+            input_refs={"edge_ids": [c.edge_id for c in result.candidates]},
             output={"decisions": [d.model_dump(mode="json") for d in ordered_decisions]},
             operation_key=op_key,
         )
@@ -473,8 +566,9 @@ class SeedAgent:
             ordered_decisions,
             key=lambda d: (
                 0 if d.verdict == "SUSPICIOUS" else (1 if d.verdict == "UNCERTAIN" else 2),
+                0 if cand_by_id[d.edge_id].sig_host_spread <= 1 else (1 if cand_by_id[d.edge_id].sig_host_spread == 2 else 2),
                 0 if d.confidence == "HIGH" else (1 if d.confidence == "MEDIUM" else 2),
-                -cand_by_id[d.edge_id].rank_score,
+                -max(cand_by_id[d.edge_id].rank_score, cand_by_id[d.edge_id].cluster_score),
                 d.edge_id,
             ),
         )
@@ -483,27 +577,30 @@ class SeedAgent:
             cand = cand_by_id[dec.edge_id]
             summary.verdict_counts[dec.verdict] = summary.verdict_counts.get(dec.verdict, 0) + 1
 
-            # 活跃子图膨胀控制：
-            # - HIGH/MEDIUM 的 SUSPICIOUS 始终允许建图追踪，防止真攻击被早先噪声挤出；
-            # - LOW 的 SUSPICIOUS 在达到 max_active_graphs 后仅高风险边建图；
-            # - UNCERTAIN 在活跃图数 >= max_active_graphs 时不再新建追踪图（仍持久化种子决策，供 Audit RESEED 复核）；
-            #   在活跃图数达到一半阈值后，要求非 LOW 置信度或较强确定性信号（rank/cluster >= 45）才建图。
             has_investigative_value = bool(dec.hypothesis or dec.questions)
-            if dec.verdict == "SUSPICIOUS":
-                should_trace = (
-                    dec.confidence in ("HIGH", "MEDIUM")
-                    or active_graph_count < max_active_graphs
-                    or cand.rank_score >= 60.0
-                    or cand.cluster_score >= 60.0
-                )
+            hard_graph_cap = max_active_graphs + 1
+            if trace_allow_eids is not None:
+                should_trace = dec.edge_id in trace_allow_eids
+            elif dec.verdict == "SUSPICIOUS":
+                # 严格遵守 max_active_graphs 上限，防止噪音种子导致子图爆炸与 Trace/Audit 耗时雪崩；
+                # 仅对超高置信+单主机高分关键锚点保留最多 +1 弹性名额。
+                if active_graph_count < max_active_graphs:
+                    should_trace = True
+                elif active_graph_count < hard_graph_cap:
+                    should_trace = (
+                        dec.confidence == "HIGH"
+                        and cand.sig_host_spread <= 1
+                        and (cand.rank_score >= 82.0 or cand.cluster_score >= 70.0)
+                    )
+                else:
+                    should_trace = False
             elif dec.verdict == "UNCERTAIN" and has_investigative_value:
                 if active_graph_count >= max_active_graphs:
                     should_trace = False
                 elif active_graph_count >= soft_uncertain_threshold:
                     should_trace = (
                         dec.confidence != "LOW"
-                        or cand.rank_score >= 45.0
-                        or cand.cluster_score >= 45.0
+                        and (cand.rank_score >= 55.0 or cand.cluster_score >= 55.0)
                     )
                 else:
                     should_trace = True
@@ -511,7 +608,32 @@ class SeedAgent:
                 should_trace = False
 
             if dec.verdict == "SUSPICIOUS":
-                priority = round(min(100.0, max(cand.rank_score, cand.cluster_score) + 20.0), 2)
+                base_score = max(cand.rank_score, cand.cluster_score)
+                is_active_chain_rel = cand.relation in (
+                    "SPAWN",
+                    "EXEC_COMMAND_OBSERVED",
+                    "LOAD_MODULE",
+                    "TLS_HANDSHAKE",
+                    "NETWORK_CONNECT",
+                    "CONNECT_ATTEMPT",
+                    "REMOTE_THREAD_CREATE",
+                    "OPEN_PROCESS",
+                )
+                is_sys_dir_plant = "file_dll_or_exec_in_system_dir_by_shell" in cand.rule_ids
+                is_zero_rule_gem = (
+                    cand.rule_score == 0.0
+                    and cand.rarity_score >= 90.0
+                    and cand.cluster_score >= 60.0
+                    and cand.sig_host_spread <= 1
+                )
+                if is_zero_rule_gem:
+                    priority = 99.5
+                elif is_active_chain_rel or is_sys_dir_plant:
+                    fleet_adj = 20.0 if cand.sig_host_spread <= 1 else (14.0 if cand.sig_host_spread == 2 else 8.0)
+                    priority = round(min(100.0, base_score + fleet_adj), 2)
+                else:
+                    # 未执行的文件创建/写入优先度略低于活跃执行、侧载与异常 C2 流，防止 Downloads 写入抢占首波 Trace
+                    priority = round(min(92.0, base_score * 0.92 + 6.0), 2)
             elif dec.verdict == "UNCERTAIN":
                 priority = round(max(10.0, max(cand.rank_score, cand.cluster_score) * 0.6), 2)
             else:
@@ -550,7 +672,190 @@ class SeedAgent:
 
         summary.total_candidates_evaluated += len(ordered_decisions)
         summary.batches_processed += 1
-        return ordered_decisions, stop_err
+        return ordered_decisions, result.stop_err
+
+    def evaluate_batch(
+        self,
+        candidates: list[SeedCandidate],
+        *,
+        batch_index: int,
+        summary: SeedRunSummary,
+        scenario_deadline: float | None = None,
+        scenario_cost_cap: float | None = None,
+    ) -> tuple[list[SeedDecisionItem], str | None]:
+        """研判单个候选批次并写入 run.sqlite（保持向后兼容的单批入口）。"""
+        res = self.evaluate_batch_readonly(
+            candidates,
+            batch_index=batch_index,
+            db_path=None,
+            scenario_deadline=scenario_deadline,
+            scenario_cost_cap=scenario_cost_cap,
+        )
+        return self.commit_batch_result(res, summary)
+
+    def evaluate_batches_concurrent(
+        self,
+        batches: list[tuple[int, list[SeedCandidate]]],
+        *,
+        summary: SeedRunSummary,
+        db_path: Path | None = None,
+        max_workers: int | None = None,
+        scenario_deadline: float | None = None,
+        scenario_cost_cap: float | None = None,
+    ) -> list[tuple[SeedBatchEvalResult, list[SeedDecisionItem]]]:
+        """多批次并发研判 + 主线程按原批次顺序串行提交 RunStore。"""
+        if not batches:
+            return []
+
+        workers = max(1, int(max_workers if max_workers is not None else self._config.seed.max_concurrency))
+        results_by_pos: dict[int, SeedBatchEvalResult] = {}
+        to_run: list[tuple[int, int, list[SeedCandidate]]] = []
+
+        # 主线程预检幂等键，已提交批次不重复消耗模型调用
+        for pos, (b_idx, cands) in enumerate(batches):
+            if not cands:
+                results_by_pos[pos] = SeedBatchEvalResult(batch_index=b_idx, candidates=[])
+                continue
+            op_key = make_seed_batch_op_key(b_idx, [c.edge_id for c in cands])
+            if self._run_store.has_decision_operation(self._run_id, op_key) is not None:
+                results_by_pos[pos] = SeedBatchEvalResult(
+                    batch_index=b_idx,
+                    candidates=list(cands),
+                    idempotent_replay=True,
+                )
+            else:
+                to_run.append((pos, b_idx, list(cands)))
+
+        if len(to_run) == 1 or workers <= 1:
+            for pos, b_idx, cands in to_run:
+                results_by_pos[pos] = self.evaluate_batch_readonly(
+                    cands,
+                    batch_index=b_idx,
+                    db_path=None,
+                    scenario_deadline=scenario_deadline,
+                    scenario_cost_cap=scenario_cost_cap,
+                )
+        elif to_run:
+            eff_db_path = db_path if db_path is not None else self._repo.db_path
+            with ThreadPoolExecutor(
+                max_workers=min(workers, len(to_run)),
+                thread_name_prefix="seed-worker",
+            ) as executor:
+                fut_map = {
+                    executor.submit(
+                        self.evaluate_batch_readonly,
+                        cands,
+                        batch_index=b_idx,
+                        db_path=eff_db_path,
+                        scenario_deadline=scenario_deadline,
+                        scenario_cost_cap=scenario_cost_cap,
+                    ): pos
+                    for pos, b_idx, cands in to_run
+                }
+                for fut, pos in fut_map.items():
+                    results_by_pos[pos] = fut.result()
+
+        # 波次全局配额统筹：多批次并发完成后，跨全波次按定向低蔓延+零规则高聚集+主机多样性优先分配活跃图名额，
+        # 避免靠前批次中的高频背景规则耗尽 max_active_graphs 而饿死靠后批次的隐蔽零规则入侵锚点。
+        wave_allow_eids: set[int] | None = None
+        if len(batches) > 1:
+            max_active_graphs = self._config.seed.max_active_graphs
+            existing_active = len(self._run_store.list_graphs(self._run_id, statuses=["ACTIVE"]))
+            rem_slots = max(0, max_active_graphs - existing_active)
+            hard_slots = max(0, (max_active_graphs + 1) - existing_active)
+
+            susp_items: list[tuple[SeedDecisionItem, SeedCandidate]] = []
+            unc_items: list[tuple[SeedDecisionItem, SeedCandidate]] = []
+            for pos in range(len(batches)):
+                res = results_by_pos[pos]
+                if res.idempotent_replay or not res.candidates:
+                    continue
+                cmap = {c.edge_id: c for c in res.candidates}
+                for dec in res.decisions:
+                    cand = cmap.get(dec.edge_id)
+                    if cand is None:
+                        continue
+                    if dec.verdict == "SUSPICIOUS":
+                        susp_items.append((dec, cand))
+                    elif dec.verdict == "UNCERTAIN" and bool(dec.hypothesis or dec.questions):
+                        unc_items.append((dec, cand))
+
+            def _wave_key(pair: tuple[SeedDecisionItem, SeedCandidate]) -> tuple[Any, ...]:
+                dec, cand = pair
+                fleet_pen = 0 if cand.sig_host_spread <= 1 else (1 if cand.sig_host_spread == 2 else 2)
+                conf_r = 0 if dec.confidence == "HIGH" else (1 if dec.confidence == "MEDIUM" else 2)
+                return (fleet_pen, conf_r, -max(cand.rank_score, cand.cluster_score), cand.edge_id)
+
+            susp_items.sort(key=_wave_key)
+            chosen_eids: set[int] = set()
+            chosen_hosts: set[int | None] = set()
+
+            # 1) 优先为全波次中的“零规则 + 极高稀有度 + 高聚集”隐蔽入侵锚点预留最多 2 槽
+            zero_rule_gems = [
+                pair
+                for pair in susp_items
+                if pair[1].rule_score == 0.0
+                and pair[1].rarity_score >= 90.0
+                and pair[1].cluster_score >= 45.0
+                and pair[1].sig_host_spread <= 2
+            ]
+            for dec, cand in zero_rule_gems[: min(2, rem_slots)]:
+                chosen_eids.add(dec.edge_id)
+                chosen_hosts.add(cand.host_id)
+
+            # 2) 按主机多样性优先轮询补足剩余名额（每台主机先拿 1 条最强定向可疑锚点）
+            for dec, cand in susp_items:
+                if len(chosen_eids) >= rem_slots:
+                    break
+                if dec.edge_id in chosen_eids:
+                    continue
+                if cand.host_id not in chosen_hosts:
+                    chosen_eids.add(dec.edge_id)
+                    chosen_hosts.add(cand.host_id)
+
+            # 3) 若仍有剩余常规名额，按全局优先级顺序补齐
+            for dec, _cand in susp_items:
+                if len(chosen_eids) >= rem_slots:
+                    break
+                if dec.edge_id not in chosen_eids:
+                    chosen_eids.add(dec.edge_id)
+
+            # 4) 仅对超高置信+单主机高分关键锚点保留最多 +1 弹性名额
+            if len(chosen_eids) < hard_slots:
+                for dec, cand in susp_items:
+                    if len(chosen_eids) >= hard_slots:
+                        break
+                    if (
+                        dec.edge_id not in chosen_eids
+                        and dec.confidence == "HIGH"
+                        and cand.sig_host_spread <= 1
+                        and (cand.rank_score >= 82.0 or cand.cluster_score >= 70.0)
+                    ):
+                        chosen_eids.add(dec.edge_id)
+
+            # 5) UNCERTAIN 仅在活跃图极少 (<2) 时少量补位
+            unc_cap = max(0, min(2, max_active_graphs) - existing_active - len(chosen_eids))
+            if unc_cap > 0 and unc_items:
+                unc_items.sort(key=_wave_key)
+                for dec, cand in unc_items:
+                    if unc_cap <= 0:
+                        break
+                    if existing_active + len(chosen_eids) >= 1 and (
+                        dec.confidence == "LOW" or (cand.rank_score < 55.0 and cand.cluster_score < 55.0)
+                    ):
+                        continue
+                    chosen_eids.add(dec.edge_id)
+                    unc_cap -= 1
+
+            wave_allow_eids = chosen_eids
+
+        # 严格按原批次顺序在主线程串行提交 RunStore（单写入者，确保活跃图配额与 graph_id 确定性）
+        committed: list[tuple[SeedBatchEvalResult, list[SeedDecisionItem]]] = []
+        for pos in range(len(batches)):
+            res = results_by_pos[pos]
+            decs, _ = self.commit_batch_result(res, summary, trace_allow_eids=wave_allow_eids)
+            committed.append((res, decs))
+        return committed
 
 
 def run_seed_stage(
@@ -567,7 +872,7 @@ def run_seed_stage(
     scenario_cost_cap: float | None = None,
     output_summary_path: Path | None = None,
 ) -> SeedRunSummary:
-    """端到端运行阶段 2.4：加载多池候选 -> 分批 Seed Agent 研判 -> 写入 run.sqlite。"""
+    """端到端运行阶段 2.4：加载多池候选 -> 并发分批 Seed Agent 研判 -> 主线程按序写入 run.sqlite。"""
     t0 = time.monotonic()
     cfg = config or load_config()
 
@@ -613,24 +918,47 @@ def run_seed_stage(
                     scenario_id=rank_report.scenario_id,
                 )
                 batch_size = cfg.seed.batch_size
-                for b_idx in range(0, len(selected), batch_size):
-                    batch = selected[b_idx : b_idx + batch_size]
-                    _, stop_err = agent.evaluate_batch(
-                        batch,
-                        batch_index=b_idx // batch_size,
+                all_batches: list[tuple[int, list[SeedCandidate]]] = [
+                    (b_idx // batch_size, selected[b_idx : b_idx + batch_size])
+                    for b_idx in range(0, len(selected), batch_size)
+                ]
+                wave_size = max(1, int(cfg.seed.max_concurrency))
+                batches_ok = 0
+                nonfatal_errors = 0
+                for w_start in range(0, len(all_batches), wave_size):
+                    if scenario_deadline is not None and time.monotonic() >= scenario_deadline:
+                        summary.stop_reason = "BUDGET_EXHAUSTED"
+                        summary.warnings.append("Seed 阶段达到时间截止线")
+                        break
+                    wave = all_batches[w_start : w_start + wave_size]
+                    committed = agent.evaluate_batches_concurrent(
+                        wave,
                         summary=summary,
+                        db_path=db_path,
+                        max_workers=wave_size,
                         scenario_deadline=scenario_deadline,
                         scenario_cost_cap=scenario_cost_cap,
                     )
-                    if stop_err is not None:
-                        if "预算" in stop_err or "时间不足" in stop_err:
+                    fatal_err: str | None = None
+                    for res, _ in committed:
+                        if res.stop_err is not None:
+                            summary.warnings.append(f"batch {res.batch_index}: {res.stop_err}")
+                            if res.is_fatal_stop and fatal_err is None:
+                                fatal_err = res.stop_err
+                            elif not res.is_fatal_stop:
+                                nonfatal_errors += 1
+                        else:
+                            batches_ok += 1
+                    if fatal_err is not None:
+                        if "预算" in fatal_err or "时间不足" in fatal_err or "配额" in fatal_err or "上限" in fatal_err:
                             summary.stop_reason = "BUDGET_EXHAUSTED"
-                        elif "不可用" in stop_err:
+                        elif "不可用" in fatal_err:
                             summary.stop_reason = "MODEL_UNAVAILABLE"
                         else:
                             summary.stop_reason = "MODEL_ERROR"
-                        summary.warnings.append(stop_err)
                         break
+                if summary.stop_reason == "COMPLETE" and nonfatal_errors > 0 and batches_ok == 0:
+                    summary.stop_reason = "MODEL_ERROR"
 
                 summary.elapsed_seconds = round(time.monotonic() - t0, 3)
                 run_store.update_run_status(

@@ -17,17 +17,20 @@ class RunState(TypedDict, total=False):
     feature_version: str
     phase: str
 
-    # 阶段 2 种子分页游标与当前批次轻量状态
+    # 阶段 2 种子分页游标与当前批次（支持多批次受控并发波次）轻量状态
     seed_cursor: dict[str, Any]
     current_seed_batch_ids: list[int]
+    current_seed_batches: list[dict[str, Any]]
     seed_batch_output: dict[str, Any] | None
 
-    # 阶段 3 溯源当前任务与单步轻量状态
+    # 阶段 3 溯源当前任务（支持跨子图多任务并发波次）与单步轻量状态
     current_task_id: int | None
     current_graph_id: int | None
+    current_task_ids: list[int]
     current_candidate_ids: list[int]
     current_query_id: str | None
     trace_step_output: dict[str, Any] | None
+    trace_batch_outputs: list[dict[str, Any]] | None
     trace_steps_done: int
     max_trace_steps: int
 
@@ -44,6 +47,7 @@ class RunState(TypedDict, total=False):
     audit_report_path: str | None
 
     # 预算保护与路由
+    initial_remaining_calls: int
     remaining_calls: int
     budget_run_id: str
     stop_reason: str | None

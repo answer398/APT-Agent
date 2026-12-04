@@ -311,6 +311,7 @@ def run_rule_detection(
         # 1. 执行声明式规则 + 外部结构化知识库/Sigma（按 relation 走 edge_by_relation 索引，单遍扫描）
         for rel in sorted(scan_relations):
             rules_for_rel = declarative_by_rel.get(rel, [])
+            t_rel_start = time.perf_counter()
             cursor = conn.execute(
                 "SELECT e.edge_id, e.relation, e.subject_id, e.object_id, e.start_us, e.end_us, "
                 "       e.host_id, e.user_id, e.session_id, e.flow_id, e.outcome, "
@@ -322,24 +323,22 @@ def run_rule_detection(
                 "FROM edges e "
                 "JOIN entities s ON s.entity_id = e.subject_id "
                 "JOIN entities o ON o.entity_id = e.object_id "
-                "WHERE e.relation = ? "
-                "ORDER BY e.start_us, e.edge_id;",
+                "WHERE e.relation = ?;",
                 (rel,),
             )
+            rel_edges_scanned = 0
             for row in cursor:
+                rel_edges_scanned += 1
                 record = _build_edge_record(row)
                 eid = row["edge_id"]
                 for rule in rules_for_rel:
                     st = stats_by_rule[rule.id]
-                    t0 = time.perf_counter()
                     st.evaluated_edges += 1
                     missing_req = check_required_fields(record, rule.required_fields)
                     if missing_req:
                         st.not_applicable_count += 1
-                        st.elapsed_ms += (time.perf_counter() - t0) * 1000.0
                         continue
                     matched, matched_fields = evaluate_condition(record, rule.condition)
-                    st.elapsed_ms += (time.perf_counter() - t0) * 1000.0
                     if matched and (eid, rule.id) not in seen_pair:
                         seen_pair.add((eid, rule.id))
                         st.hit_count += 1
@@ -361,9 +360,7 @@ def run_rule_detection(
                             )
                         )
                 if ext_engine is not None:
-                    t_ext = time.perf_counter()
                     ext_hits = ext_engine.evaluate_edge(record, feature_version=feature_version)
-                    ext_ms = (time.perf_counter() - t_ext) * 1000.0
                     for eh in ext_hits:
                         key = (eh.anchor_edge_id, eh.rule_id)
                         if key in seen_pair:
@@ -382,7 +379,11 @@ def run_rule_detection(
                             ext_stats[eh.rule_id] = est
                         est.evaluated_edges += 1
                         est.hit_count += 1
-                        est.elapsed_ms += ext_ms
+            rel_elapsed_ms = (time.perf_counter() - t_rel_start) * 1000.0
+            if rules_for_rel and rel_edges_scanned > 0:
+                share_ms = rel_elapsed_ms / len(rules_for_rel)
+                for rule in rules_for_rel:
+                    stats_by_rule[rule.id].elapsed_ms += share_ms
 
         # 2. 执行局部序列匹配规则（基于索引查询）
         for rule in sequence_rules:

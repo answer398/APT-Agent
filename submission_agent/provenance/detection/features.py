@@ -47,11 +47,20 @@ _TRUSTED_SYS_DIR_MARKERS = (
 _TRUSTED_BIN_DIR_MARKERS = (
     "\\windows\\system32\\",
     "\\windows\\syswow64\\",
+    "\\program files\\",
+    "\\program files (x86)\\",
     "/usr/bin/",
     "/bin/",
     "/usr/sbin/",
     "/sbin/",
 )
+_BENIGN_OS_MAINT_FILE_MARKERS = (
+    "\\windows\\softwaredistribution\\download\\",
+    "\\windows\\wer\\reportqueue\\",
+    "\\windows\\wer\\reportarchive\\",
+    "\\programdata\\microsoft\\windows defender\\scans\\history\\",
+)
+_SERVICE_HOST_BASES = frozenset({"svchost.exe", "services.exe"})
 _NONSTANDARD_EXEC_MARKERS = (
     "\\downloads\\",
     "\\desktop\\",
@@ -565,14 +574,20 @@ def _compute_semantic_prior(
                 boost += 10.0
                 reasons.append("nonstandard_exec_dir")
             elif (
+                not is_readonly_ps
+                and _basename(subject_name) in _SERVICE_HOST_BASES
+                and _basename(object_name) in _SCRIPT_INTERPRETER_BASES
+            ):
+                boost += 10.0
+                reasons.append("service_spawns_shell")
+            elif (
                 boost == 0.0
                 and not is_readonly_ps
-                and _is_in_markers(subj_low, _TRUSTED_BIN_DIR_MARKERS)
                 and _is_in_markers(obj_low, _TRUSTED_BIN_DIR_MARKERS)
                 and _basename(object_name) not in _SCRIPT_INTERPRETER_BASES
             ):
                 mult = min(mult, 0.72)
-                reasons.append("trusted_sys_to_sys_spawn")
+                reasons.append("trusted_bin_dir_spawn")
 
     # 2. 动态库加载语义先验（区分未签名/非常规路径 vs 系统目录已签名 DLL 长尾）
     elif relation == "LOAD_MODULE":
@@ -610,6 +625,9 @@ def _compute_semantic_prior(
             else:
                 boost += 5.0
                 reasons.append("executable_file_op")
+        elif _is_in_markers(obj_low, _BENIGN_OS_MAINT_FILE_MARKERS):
+            mult = min(mult, 0.55)
+            reasons.append("benign_os_maint_file_dir")
 
     # 4. 网络外联 / TLS / 证书 / DNS / HTTP 语义先验
     elif relation in ("CONNECT", "CONNECT_ATTEMPT", "NETWORK_CONNECT"):
@@ -898,6 +916,9 @@ def compute_edge_features(
         edge_meta_list: list[dict[str, Any]] = []
         cohort_sig_counts: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
         global_rel_sig_counts: dict[str, Counter[str]] = defaultdict(Counter)
+        # 跨主机角色无关的全局行为签名（剥离 host_role，用于识别全网多主机重复的企业运维/更新背景）
+        fleet_sig_counts: Counter[tuple[str, str]] = Counter()
+        fleet_sig_hosts: dict[tuple[str, str], set[int]] = defaultdict(set)
         numeric_samples: dict[tuple[str, str], list[float]] = defaultdict(list)
         distinct_dst_by_subject: dict[tuple[str, int], set[int]] = defaultdict(set)
         session_total_edges: Counter[int] = Counter()
@@ -935,6 +956,11 @@ def compute_edge_features(
             )
             cohort_sig_counts[(rel, h_role)][sig] += 1
             global_rel_sig_counts[rel][sig] += 1
+            sig_parts = sig.split("|", 2)
+            sig_no_role = f"{sig_parts[0]}|{sig_parts[2]}" if len(sig_parts) == 3 else sig
+            fleet_sig_counts[(rel, sig_no_role)] += 1
+            if r["host_id"] is not None:
+                fleet_sig_hosts[(rel, sig_no_role)].add(int(r["host_id"]))
 
             num_vals = _extract_numeric_metrics(rel, eattrs)
             for m_name, m_val in num_vals.items():
@@ -990,6 +1016,7 @@ def compute_edge_features(
                     "subject_name": r["subject_name"],
                     "object_name": r["object_name"],
                     "signature": sig,
+                    "sig_no_role": sig_no_role,
                     "numeric": num_vals,
                     "sem_boost": sem_boost,
                     "sem_mult": sem_mult,
@@ -1112,14 +1139,21 @@ def compute_edge_features(
         if max_num_anomaly is not None and max_num_anomaly >= 70.0:
             total_numeric_anomaly_edges += 1
 
-        # 9.3 规则分
+        # 9.3 规则分（结合跨多主机高频重复基线衰减：3+ 主机且 >=5 次的非危急规则行为降权）
         sevs = rule_sevs_by_edge.get(eid, [])
         has_rule = bool(sevs)
         rule_score = _compute_rule_score(sevs)
+        raw_max_sev = max((s for _, s in raw_hits_by_edge.get(eid, ())), default=0)
+        sig_no_role: str = item["sig_no_role"]
+        sig_host_spread = len(fleet_sig_hosts.get((rel, sig_no_role), ()))
+        global_sig_count = int(fleet_sig_counts.get((rel, sig_no_role), sig_count))
+        is_fleet_background = sig_host_spread >= 3 and global_sig_count >= 5 and raw_max_sev < 85
+        if has_rule and is_fleet_background:
+            rule_score = round(rule_score * 0.65, 2)
         if has_rule:
             total_rule_hit_edges += 1
 
-        # 9.4 合并签名稀有度、数值异常与通用语义先验（对无规则良性长尾降权，对非常规语义加权）
+        # 9.4 合并签名稀有度、数值异常与通用语义先验（对无规则良性长尾与跨主机高频背景降权，对非常规语义加权）
         if sig_rarity_pct is not None and max_num_anomaly is not None:
             raw_rarity: float | None = round(max(sig_rarity_pct, 0.7 * sig_rarity_pct + 0.3 * max_num_anomaly), 2)
         elif sig_rarity_pct is not None:
@@ -1133,8 +1167,10 @@ def compute_edge_features(
         sem_mult: float = item["sem_mult"]
         sem_demoted: bool = item["sem_demoted"] and (not has_rule)
         if raw_rarity is not None:
-            if has_rule or sem_boost > 0.0:
-                eff_rarity: float | None = round(min(100.0, max(0.0, raw_rarity + sem_boost)), 2)
+            if is_fleet_background:
+                eff_rarity: float | None = round(min(100.0, max(0.0, raw_rarity * 0.72)), 2)
+            elif has_rule or sem_boost > 0.0:
+                eff_rarity = round(min(100.0, max(0.0, raw_rarity + sem_boost)), 2)
             elif sem_mult < 1.0:
                 eff_rarity = round(min(100.0, max(0.0, raw_rarity * sem_mult)), 2)
             else:
@@ -1206,6 +1242,8 @@ def compute_edge_features(
             {
                 "item": item,
                 "sig_count": sig_count,
+                "sig_host_spread": sig_host_spread,
+                "global_sig_count": global_sig_count,
                 "c_n": c_n,
                 "c_v": c_v,
                 "cohort_fallback": cohort_fallback,
@@ -1373,6 +1411,8 @@ def compute_edge_features(
             "signature": sig,
             "host_role": h_role,
             "sig_count": sig_count,
+            "sig_host_spread": rec["sig_host_spread"],
+            "global_sig_count": rec["global_sig_count"],
             "cohort_n": rec["c_n"],
             "cohort_v": rec["c_v"],
             "cohort_fallback": rec["cohort_fallback"],

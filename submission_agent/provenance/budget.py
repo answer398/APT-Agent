@@ -69,6 +69,10 @@ class BudgetManager:
         self._scenario_call_caps: dict[str, int] = {}
 
     @property
+    def clock(self) -> Callable[[], float]:
+        return self._clock
+
+    @property
     def elapsed_wall_seconds(self) -> float:
         return max(0.0, self._clock() - self._start_time)
 
@@ -139,7 +143,15 @@ class BudgetManager:
         per_wall = usable_wall / count
         with self._lock:
             ledger = self._scenarios.setdefault(scenario, ScenarioLedger())
-            self._scenario_call_caps[scenario] = self._budget.max_model_calls_per_scenario
+            base_calls = self._budget.max_model_calls_per_scenario
+            if pass_index == 1 or base_calls == 0:
+                effective_call_cap = base_calls
+                pass_call_budget = base_calls
+            else:
+                extra_calls = max(8, base_calls // 2)
+                effective_call_cap = ledger.model_calls + extra_calls
+                pass_call_budget = extra_calls
+            self._scenario_call_caps[scenario] = effective_call_cap
             already_spent = ledger.known_cost_cny + ledger.estimated_cost_cny
         # 二轮配额是在一轮已消耗基础上追加的新增预算上限，避免 reserve 按累计费用误判超限。
         effective_cost_cap = per_cost if pass_index == 1 else (already_spent + per_cost)
@@ -149,7 +161,7 @@ class BudgetManager:
             cost_limit_cny=effective_cost_cap,
             wall_limit_seconds=per_wall,
             deadline_monotonic=now + per_wall,
-            max_model_calls=self._budget.max_model_calls_per_scenario,
+            max_model_calls=pass_call_budget,
         )
 
     def effective_timeout(
@@ -195,7 +207,12 @@ class BudgetManager:
                 raise BudgetExhaustedError("全局软费用预算不足")
 
             if scenario_cost_cap is not None:
-                scenario_spent = ledger.known_cost_cny + ledger.estimated_cost_cny
+                scenario_active = sum(
+                    r.estimated_cost_cny
+                    for r in self._active_reservations.values()
+                    if r.scenario == scenario
+                )
+                scenario_spent = ledger.known_cost_cny + ledger.estimated_cost_cny + scenario_active
                 if scenario_spent + est > scenario_cost_cap + 1e-12:
                     raise BudgetExhaustedError(f"场景 {scenario} 费用配额不足")
 

@@ -11,6 +11,8 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -52,6 +54,20 @@ class AuditAgentIssue(BaseModel):
     reason: str = Field(min_length=1)
     action: AuditAction
     query: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _norm_severity(cls, v: Any) -> Any:
+        if not isinstance(v, str):
+            return v
+        u = v.strip().upper()
+        if u in ("CRITICAL", "CRIT", "SEVERE", "HIGH"):
+            return "HIGH"
+        if u in ("WARN", "WARNING", "MED", "MODERATE", "MEDIUM"):
+            return "MEDIUM"
+        if u in ("INFO", "MINOR", "LOW"):
+            return "LOW"
+        return u
 
     @field_validator("type", "reason")
     @classmethod
@@ -97,6 +113,20 @@ class AuditAttackStep(BaseModel):
     confidence: ConfidenceType = "MEDIUM"
     description: str = Field(min_length=1)
 
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _norm_confidence(cls, v: Any) -> Any:
+        if not isinstance(v, str):
+            return v
+        u = v.strip().upper()
+        if u in ("CRITICAL", "VERY_HIGH", "HIGH"):
+            return "HIGH"
+        if u in ("MED", "MODERATE", "MEDIUM"):
+            return "MEDIUM"
+        if u in ("VERY_LOW", "LOW"):
+            return "LOW"
+        return u
+
     @field_validator("tactic")
     @classmethod
     def _norm_tactic(cls, v: str) -> str:
@@ -135,6 +165,31 @@ class AuditAgentOutput(BaseModel):
     issues: list[AuditAgentIssue] = Field(default_factory=list)
     attack_steps: list[AuditAttackStep] = Field(default_factory=list)
     unresolved_questions: list[str] = Field(default_factory=list)
+
+    @field_validator("verdict", mode="before")
+    @classmethod
+    def _norm_verdict(cls, v: Any) -> Any:
+        if not isinstance(v, str):
+            return v
+        u = v.strip().upper()
+        if u in ("PASS", "PASSED", "OK", "CLEAN", "APPROVED", "SUCCESS"):
+            return "PASS"
+        if u in ("FAILED", "FAIL", "FAILURE", "ERROR", "REJECT", "REJECTED", "INVALID"):
+            return "FAILED"
+        if u in (
+            "PARTIAL",
+            "NEEDS_MORE_EVIDENCE",
+            "NEED_MORE_EVIDENCE",
+            "INCOMPLETE",
+            "WARN",
+            "WARNING",
+            "PENDING",
+            "UNCERTAIN",
+            "DEFER",
+            "NEEDS_REVIEW",
+        ):
+            return "PARTIAL"
+        return u
 
 
 @dataclass
@@ -240,6 +295,21 @@ def _compact_attrs(attrs: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+@dataclass
+class _AuditBatchCallResult:
+    """单批独立审计模型调用的线程本地结果与用量统计（不共享可变 AuditRunRecord）。"""
+
+    parsed: AuditAgentOutput | None = None
+    ok: bool = False
+    error: str | None = None
+    model_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_cny: float = 0.0
+    usage_complete: bool = True
+
+
 class AuditAgent:
     """阶段 4.2 独立审计 Agent：独立核验、受控应用与反馈去重。"""
 
@@ -253,8 +323,8 @@ class AuditAgent:
         run_id: str,
         feature_version: str = "v1",
         valid_physical_ids: set[str] | None = None,
-        max_raw_previews: int = 8,
-        raw_preview_bytes: int = 360,
+        max_raw_previews: int = 6,
+        raw_preview_bytes: int = 280,
     ) -> None:
         self._repo = repo
         self._store = run_store
@@ -344,6 +414,10 @@ class AuditAgent:
             if attack_cnt > 0 or hard_err_cnt > 0:
                 must_audit_gids.add(gid)
 
+            if str(g.get("status") or "") == "AUDIT_REJECTED" and hard_err_cnt == 0 and attack_cnt == 0:
+                skipped_all_rejected.append(g)
+                continue
+
             if (
                 attack_cnt == 0
                 and defer_cnt == 0
@@ -367,7 +441,27 @@ class AuditAgent:
             scored_graphs.append((sort_key, g))
 
         scored_graphs.sort(key=lambda item: item[0], reverse=True)
-        ordered = [g for _, g in scored_graphs]
+        # 若已存在含 ATTACK 边或硬错误的子图，过滤掉纯 CONTEXT 或 0-ATTACK 的 UNCERTAIN 背景子图，
+        # 防止无关空图膨胀 Audit 上下文并拖慢收敛。
+        has_attack_or_err = any(
+            meta_by_graph[int(g["graph_id"])]["attack_cnt"] > 0
+            or meta_by_graph[int(g["graph_id"])]["hard_err_cnt"] > 0
+            for _, g in scored_graphs
+        )
+        if has_attack_or_err:
+            filtered_scored = [
+                (sk, g)
+                for sk, g in scored_graphs
+                if meta_by_graph[int(g["graph_id"])]["attack_cnt"] > 0
+                or meta_by_graph[int(g["graph_id"])]["hard_err_cnt"] > 0
+                or (
+                    meta_by_graph[int(g["graph_id"])]["defer_cnt"] > 0
+                    and meta_by_graph[int(g["graph_id"])]["seed_verdict"] == "SUSPICIOUS"
+                )
+            ]
+            ordered = [g for _, g in filtered_scored] if filtered_scored else [g for _, g in scored_graphs]
+        else:
+            ordered = [g for _, g in scored_graphs]
         if not ordered and skipped_all_rejected:
             ordered = skipped_all_rejected
         return ordered, members_by_graph, links_by_graph, meta_by_graph, must_audit_gids
@@ -380,6 +474,7 @@ class AuditAgent:
         members_by_graph_in: dict[int, list[dict[str, Any]]] | None = None,
         links_by_graph_in: dict[int, list[dict[str, Any]]] | None = None,
         meta_by_graph_in: dict[int, dict[str, Any]] | None = None,
+        all_ordered_graphs: list[dict[str, Any]] | None = None,
         batch_index: int = 0,
         total_batches: int = 1,
     ) -> tuple[dict[str, Any], set[int], set[int], set[str]]:
@@ -390,16 +485,23 @@ class AuditAgent:
 
         返回: (payload, allowed_graph_ids, allowed_edge_ids, allowed_physical_ids)
         """
-        if graphs_subset is None or members_by_graph_in is None or links_by_graph_in is None or meta_by_graph_in is None:
+        if (
+            graphs_subset is None
+            or members_by_graph_in is None
+            or links_by_graph_in is None
+            or meta_by_graph_in is None
+        ):
             ordered_graphs, members_by_graph, links_by_graph, meta_by_graph, _ = (
                 self._prioritize_graphs_for_audit(det_report)
             )
             graphs = ordered_graphs if graphs_subset is None else graphs_subset
+            overview_graphs = all_ordered_graphs if all_ordered_graphs is not None else ordered_graphs
         else:
             graphs = graphs_subset
             members_by_graph = members_by_graph_in
             links_by_graph = links_by_graph_in
             meta_by_graph = meta_by_graph_in
+            overview_graphs = all_ordered_graphs if all_ordered_graphs is not None else graphs
 
         allowed_graph_ids: set[int] = set()
         allowed_edge_ids: set[int] = set()
@@ -485,6 +587,77 @@ class AuditAgent:
             return str(ent.get("display_name") or ent.get("canonical_key") or eid)
 
         role_display_order = {"ATTACK": 0, "DEFER": 1, "CONTEXT": 2, "REJECT": 3}
+        seed_eids_batch = [int(g["seed_edge_id"]) for g in graphs]
+        seed_prevalence = self._repo.get_edge_prevalence_batch(
+            seed_eids_batch, feature_version=self._feature_version
+        )
+        session_shell_bases = frozenset(
+            {"login", "sshd", "sshd-session", "su", "sudo", "systemd", "bash", "sh", "dash", "zsh", "explorer.exe"}
+        )
+        os_maint_file_markers = (
+            "\\windows\\softwaredistribution\\download\\",
+            "\\windows\\wer\\reportqueue\\",
+            "\\windows\\wer\\reportarchive\\",
+            "\\programdata\\microsoft\\windows defender\\scans\\history\\",
+        )
+
+        def _classify_chain_profile(att_edges: list[dict[str, Any]]) -> str:
+            if not att_edges:
+                return "NO_ATTACK_EDGES"
+            rels = [str(ed["relation"]) for ed in att_edges]
+            spawn_edges = [ed for ed in att_edges if str(ed["relation"]) in ("SPAWN", "EXEC_COMMAND_OBSERVED")]
+            leaf_exec_cnt = 0
+            for ed in spawn_edges:
+                lbl = (_ent_label(ed.get("object_id")) or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+                if lbl and lbl not in session_shell_bases:
+                    leaf_exec_cnt += 1
+            non_maint_file_writes = [
+                ed
+                for ed in att_edges
+                if str(ed["relation"]) in ("CREATE_FILE", "WRITE_FILE", "DELETE_FILE", "MODIFY_REGISTRY")
+                and not any(
+                    m in (_ent_label(ed.get("object_id")) or "").lower() for m in os_maint_file_markers
+                )
+            ]
+            has_any_file_write = any(
+                r in ("CREATE_FILE", "WRITE_FILE", "DELETE_FILE", "MODIFY_REGISTRY") for r in rels
+            )
+            has_file_write = bool(non_maint_file_writes)
+            has_load_or_read = any(r in ("LOAD_MODULE", "READ_FILE") for r in rels)
+            has_net = any(
+                r
+                in (
+                    "CONNECT",
+                    "CONNECT_ATTEMPT",
+                    "NETWORK_CONNECT",
+                    "TLS_HANDSHAKE",
+                    "CERT_OBSERVED",
+                    "TRANSFER_FILE",
+                    "HTTP_REQUEST",
+                    "HTTP_REQUEST_OBSERVED",
+                    "DNS_QUERY",
+                )
+                for r in rels
+            )
+            has_anomalous_tls = any(r in ("TLS_HANDSHAKE", "CERT_OBSERVED") for r in rels)
+            has_inj = any(r in ("OPEN_PROCESS", "REMOTE_THREAD_CREATE") for r in rels)
+            has_exec_or_load = bool(spawn_edges) or has_load_or_read or has_inj
+            if has_any_file_write and not has_exec_or_load and not has_net:
+                return "UNEXECUTED_FILE_WRITE"
+            if has_net and not has_exec_or_load and not has_file_write and not has_anomalous_tls:
+                return "NETWORK_ONLY_NO_EXEC"
+            if not has_file_write and not has_load_or_read and not has_net and not has_inj and leaf_exec_cnt <= 1:
+                return "DEAD_END_SINGLE_PROC"
+            if (
+                (has_file_write and has_exec_or_load)
+                or (spawn_edges and has_load_or_read)
+                or (has_net and (bool(spawn_edges) or has_file_write or has_load_or_read or has_anomalous_tls))
+                or leaf_exec_cnt >= 2
+                or has_inj
+            ):
+                return "MULTI_STAGE_CHAIN"
+            return "OTHER"
+
         graph_payloads: list[dict[str, Any]] = []
         attack_preview_candidates: list[str] = []
         defer_preview_candidates: list[str] = []
@@ -508,11 +681,62 @@ class AuditAgent:
                     int(m["edge_id"]),
                 )
             )
-            # 确保全部 ATTACK 成员都进入审计视野，再补齐其余待审成员至上限 40
+            # 确保全部 ATTACK 成员都进入审计视野，收紧非 ATTACK 成员上限控制 Audit 上下文体积
             attack_only = [m for m in filtered_members if str(m["role"]) == "ATTACK"]
             non_attack = [m for m in filtered_members if str(m["role"]) != "ATTACK"]
-            max_non_attack = max(10, 40 - len(attack_only))
+            max_non_attack = max(8, 18 - len(attack_only))
             selected_members = [*attack_only, *non_attack[:max_non_attack]]
+
+            attack_edge_dicts = [
+                edges_map[int(m["edge_id"])]
+                for m in attack_only
+                if int(m["edge_id"]) in edges_map
+            ]
+            chain_profile = _classify_chain_profile(attack_edge_dicts)
+            seed_prev = seed_prevalence.get(seed_eid, {"host_spread": 1, "global_count": 1})
+
+            # 同步富化 READ_FILE 成员的 prior_file_write 来源（与检索工具保持一致），
+            # 避免审计将“被劫持进程读取近期由 Shell/非常规进程写入的载荷文件”误判为常规系统资源读取。
+            read_member_eids = [
+                int(m["edge_id"])
+                for m in selected_members
+                if edges_map.get(int(m["edge_id"]), {}).get("relation") == "READ_FILE"
+            ]
+            audit_prior_writes: dict[int, dict[str, Any]] = {}
+            if read_member_eids:
+                for reid in read_member_eids[:16]:
+                    red = edges_map[reid]
+                    fid = int(red["object_id"])
+                    r_ts = red.get("start_us")
+                    r_subj = int(red["subject_id"])
+                    writes = self._repo.find_by_object(
+                        fid, relations=["CREATE_FILE", "WRITE_FILE"], limit=6
+                    )["items"]
+                    best_w: dict[str, Any] | None = None
+                    for wed in writes:
+                        if int(wed["subject_id"]) == r_subj:
+                            continue
+                        w_ts = wed.get("start_us")
+                        if r_ts is not None and w_ts is not None and int(w_ts) > int(r_ts) + 2_000_000:
+                            continue
+                        if best_w is None or (w_ts or 0) > (best_w.get("start_us") or 0):
+                            best_w = wed
+                    if best_w is not None:
+                        went = self._repo.get_entity(int(best_w["subject_id"]))
+                        wname = str(
+                            (went.get("display_name") or went.get("canonical_key")) if went else best_w["subject_id"]
+                        )
+                        delta_s = (
+                            round((int(r_ts) - int(best_w["start_us"])) / 1_000_000.0, 1)
+                            if (r_ts is not None and best_w.get("start_us") is not None)
+                            else None
+                        )
+                        audit_prior_writes[reid] = {
+                            "write_edge_id": int(best_w["edge_id"]),
+                            "relation": str(best_w["relation"]),
+                            "writer": wname,
+                            "delta_sec": delta_s,
+                        }
 
             member_items: list[dict[str, Any]] = []
             for m in selected_members:
@@ -523,6 +747,9 @@ class AuditAgent:
                     attack_preview_candidates.extend(exportable_by_edge.get(eid, ev_pids[:2])[:2])
                 elif str(m["role"]) == "DEFER" and eid == seed_eid:
                     defer_preview_candidates.extend(ev_pids[:1])
+                m_attrs = _compact_attrs(ed.get("attrs")) if ed else {}
+                if eid in audit_prior_writes:
+                    m_attrs["prior_file_write"] = audit_prior_writes[eid]
                 member_items.append(
                     {
                         "edge_id": eid,
@@ -536,7 +763,7 @@ class AuditAgent:
                         "host": _ent_label(ed.get("host_id")) if ed else None,
                         "start_us": ed.get("start_us") if ed else None,
                         "outcome": ed.get("outcome") if ed else None,
-                        "attrs": _compact_attrs(ed.get("attrs")) if ed else {},
+                        "attrs": m_attrs,
                         "evidence_physical_ids": ev_pids,
                     }
                 )
@@ -549,7 +776,7 @@ class AuditAgent:
                     "strength": lk["strength"],
                     "evidence_ids": (lk.get("evidence_ids") or [])[:4],
                 }
-                for lk in links_by_graph[gid][:30]
+                for lk in links_by_graph[gid][:25]
             ]
             graph_payloads.append(
                 {
@@ -557,9 +784,13 @@ class AuditAgent:
                     "seed_edge_id": seed_eid,
                     "seed_verdict": g_meta.get("seed_verdict") or str(g.get("seed_verdict") or ""),
                     "seed_priority": round(float(g_meta.get("seed_priority") or g.get("seed_priority") or 0.0), 2),
+                    "chain_profile": chain_profile,
+                    "seed_fleet_prevalence": seed_prev,
+                    "attack_count": len(attack_only),
+                    "causal_link_count": len(links_by_graph[gid]),
                     "status": g["status"],
                     "stop_reason": g["stop_reason"],
-                    "open_questions": (g.get("open_questions") or [])[:8],
+                    "open_questions": (g.get("open_questions") or [])[:6],
                     "members": member_items,
                     "causal_links": link_items,
                 }
@@ -609,6 +840,54 @@ class AuditAgent:
                 }
             )
 
+        # 构建全场景跨批次子图总览（即使在多批次拆分审计下，每个批次仍能看到全局是否存在确凿 MULTI_STAGE_CHAIN，
+        # 避免次级批次因视野盲区而错误保留孤立下载/死胡同噪声子图）。
+        scenario_overview: list[dict[str, Any]] = []
+        overview_seed_eids: set[int] = set()
+        overview_att_eids_by_g: dict[int, list[int]] = {}
+        for og in overview_graphs[:20]:
+            ogid = int(og["graph_id"])
+            os_eid = int(og["seed_edge_id"])
+            overview_seed_eids.add(os_eid)
+            omembers = members_by_graph.get(ogid) or self._store.list_graph_members(ogid)
+            att_ids = [int(m["edge_id"]) for m in omembers if str(m["role"]) == "ATTACK"]
+            overview_att_eids_by_g[ogid] = att_ids
+            overview_seed_eids.update(att_ids)
+        missing_ov_eids = sorted(overview_seed_eids - set(edges_map.keys()))
+        if missing_ov_eids:
+            ov_edges = self._repo.get_edges_batch(missing_ov_eids, include_evidence=False)
+            ov_ent_ids: set[int] = set()
+            for ed in ov_edges.values():
+                ov_ent_ids.add(int(ed["subject_id"]))
+                ov_ent_ids.add(int(ed["object_id"]))
+                if ed.get("host_id") is not None:
+                    ov_ent_ids.add(int(ed["host_id"]))
+            missing_ov_ents = sorted(ov_ent_ids - set(entities_map.keys()))
+            if missing_ov_ents:
+                entities_map.update(self._repo.get_entities_batch(missing_ov_ents))
+            ov_edges_lookup = {**edges_map, **ov_edges}
+        else:
+            ov_edges_lookup = edges_map
+
+        for og in overview_graphs[:20]:
+            ogid = int(og["graph_id"])
+            os_eid = int(og["seed_edge_id"])
+            sed = ov_edges_lookup.get(os_eid)
+            att_eds = [ov_edges_lookup[e] for e in overview_att_eids_by_g.get(ogid, []) if e in ov_edges_lookup]
+            ov_profile = _classify_chain_profile(att_eds)
+            scenario_overview.append(
+                {
+                    "graph_id": ogid,
+                    "in_current_batch": ogid in allowed_graph_ids,
+                    "chain_profile": ov_profile,
+                    "attack_count": len(att_eds),
+                    "causal_link_count": len(links_by_graph.get(ogid) or []),
+                    "host": _ent_label(sed.get("host_id")) if sed else None,
+                    "seed_relation": str(sed["relation"]) if sed else None,
+                    "seed_object": (_ent_label(sed.get("object_id")) or "")[:80] if sed else None,
+                }
+            )
+
         seeds = self._store.list_seeds(self._run_id)
         # 优先列出本批子图成员与因果边的 edge_id，避免按升序截断丢失高号边
         extra_allowed = sorted(allowed_edge_ids - batch_edge_seen)
@@ -628,6 +907,7 @@ class AuditAgent:
                 "allowed_reseed_pools": list(POOL_ORDER),
                 "allowed_templates": sorted(ALL_TEMPLATES),
             },
+            "scenario_graph_overview": scenario_overview,
             "graphs": graph_payloads,
             "raw_evidence_previews": raw_previews,
             "allowed_graph_ids": sorted(allowed_graph_ids),
@@ -635,17 +915,19 @@ class AuditAgent:
         }
         return payload, allowed_graph_ids, allowed_edge_ids, allowed_physical_ids
 
-    def _call_model_with_repair(
+    def _call_model_with_repair_standalone(
         self,
         *,
+        scenario_id: str,
         payload: dict[str, Any],
         allowed_graph_ids: set[int],
         allowed_edge_ids: set[int],
         allowed_physical_ids: set[str],
-        record: AuditRunRecord,
         scenario_deadline: float | None = None,
         scenario_cost_cap: float | None = None,
-    ) -> tuple[AuditAgentOutput | None, bool, str | None]:
+    ) -> _AuditBatchCallResult:
+        """线程安全的单批审计模型调用与非法 ID 修复，返回独立用量对象。"""
+        call_res = _AuditBatchCallResult()
         messages: list[dict[str, str]] = [
             {"role": "system", "content": self._system_prompt},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -653,24 +935,24 @@ class AuditAgent:
 
         for attempt in range(2):
             resp = self._client.complete_json(
-                scenario=record.scenario_id,
+                scenario=scenario_id,
                 messages=messages,
                 schema=AuditAgentOutput,
-                max_tokens=3200,
+                max_tokens=None,
                 reasoning_effort=self._config.model.reasoning_effort,
                 scenario_deadline=scenario_deadline,
                 scenario_cost_cap=scenario_cost_cap,
             )
-            record.model_calls += int(resp.usage.api_calls)
+            call_res.model_calls += int(resp.usage.api_calls)
             if resp.usage.prompt_tokens is not None:
-                record.prompt_tokens += resp.usage.prompt_tokens
+                call_res.prompt_tokens += resp.usage.prompt_tokens
             if resp.usage.completion_tokens is not None:
-                record.completion_tokens += resp.usage.completion_tokens
+                call_res.completion_tokens += resp.usage.completion_tokens
             if resp.usage.reasoning_tokens is not None:
-                record.reasoning_tokens += resp.usage.reasoning_tokens
-            record.cost_cny = round(record.cost_cny + resp.usage.cost_cny, 6)
+                call_res.reasoning_tokens += resp.usage.reasoning_tokens
+            call_res.cost_cny = round(call_res.cost_cny + resp.usage.cost_cny, 6)
             if not resp.usage.usage_complete:
-                record.usage_complete = False
+                call_res.usage_complete = False
 
             if not resp.ok or resp.parsed is None:
                 err = resp.error or "audit_model_failed"
@@ -683,20 +965,26 @@ class AuditAgent:
                         }
                     )
                     continue
-                return None, False, err
+                call_res.error = err
+                return call_res
 
             parsed = AuditAgentOutput.model_validate(resp.parsed)
 
-            # 检查是否引用了未出现过的非法 ID
+            # 检查是否引用了未出现过的非法 ID：
+            # 仅当出现非法 graph_id、或某条 issue 全部 edge_ids 非法（无任何有效目标）且剩余时间充足时才触发重调修复；
+            # 若仅为个别越批附带 ID，直接确定性剥离非法项（避免为 1 个冗余 ID 消耗 30s 整批重调甚至超时）。
             invalid_gids: list[int] = []
             invalid_eids: list[int] = []
             invalid_pids: list[str] = []
+            has_empty_after_strip = False
             for iss in parsed.issues:
                 if iss.graph_id is not None and iss.graph_id not in allowed_graph_ids:
                     invalid_gids.append(iss.graph_id)
-                for eid in iss.edge_ids:
-                    if eid not in allowed_edge_ids:
-                        invalid_eids.append(eid)
+                bad_e = [eid for eid in iss.edge_ids if eid not in allowed_edge_ids]
+                if bad_e:
+                    invalid_eids.extend(bad_e)
+                    if len(bad_e) == len(iss.edge_ids):
+                        has_empty_after_strip = True
                 for pid in iss.evidence_ids:
                     if pid not in allowed_physical_ids:
                         invalid_pids.append(pid)
@@ -706,10 +994,14 @@ class AuditAgent:
                         try:
                             if int(q_aid) not in allowed_edge_ids:
                                 invalid_eids.append(int(q_aid))
+                                has_empty_after_strip = True
                         except (TypeError, ValueError):
                             invalid_eids.append(-1)
+                            has_empty_after_strip = True
 
-            if (invalid_gids or invalid_eids or invalid_pids) and attempt == 0:
+            has_severe_invalid = bool(invalid_gids) or has_empty_after_strip
+            has_repair_time = scenario_deadline is None or (scenario_deadline - time.monotonic()) >= 25.0
+            if has_severe_invalid and attempt == 0 and has_repair_time:
                 prev_json = json.dumps(parsed.model_dump(mode="json"), ensure_ascii=False)
                 messages.append({"role": "assistant", "content": prev_json})
                 messages.append(
@@ -726,9 +1018,54 @@ class AuditAgent:
                 )
                 continue
 
-            return parsed, True, None
+            if invalid_eids or invalid_pids:
+                cleaned_issues: list[AuditAgentIssue] = []
+                for iss in parsed.issues:
+                    cleaned_issues.append(
+                        iss.model_copy(
+                            update={
+                                "edge_ids": [e for e in iss.edge_ids if e in allowed_edge_ids],
+                                "evidence_ids": [p for p in iss.evidence_ids if p in allowed_physical_ids],
+                            }
+                        )
+                    )
+                parsed = parsed.model_copy(update={"issues": cleaned_issues})
 
-        return None, False, "audit_repair_exhausted"
+            call_res.parsed = parsed
+            call_res.ok = True
+            return call_res
+
+        call_res.error = "audit_repair_exhausted"
+        return call_res
+
+    def _call_model_with_repair(
+        self,
+        *,
+        payload: dict[str, Any],
+        allowed_graph_ids: set[int],
+        allowed_edge_ids: set[int],
+        allowed_physical_ids: set[str],
+        record: AuditRunRecord,
+        scenario_deadline: float | None = None,
+        scenario_cost_cap: float | None = None,
+    ) -> tuple[AuditAgentOutput | None, bool, str | None]:
+        call_res = self._call_model_with_repair_standalone(
+            scenario_id=record.scenario_id,
+            payload=payload,
+            allowed_graph_ids=allowed_graph_ids,
+            allowed_edge_ids=allowed_edge_ids,
+            allowed_physical_ids=allowed_physical_ids,
+            scenario_deadline=scenario_deadline,
+            scenario_cost_cap=scenario_cost_cap,
+        )
+        record.model_calls += call_res.model_calls
+        record.prompt_tokens += call_res.prompt_tokens
+        record.completion_tokens += call_res.completion_tokens
+        record.reasoning_tokens += call_res.reasoning_tokens
+        record.cost_cny = round(record.cost_cny + call_res.cost_cny, 6)
+        if not call_res.usage_complete:
+            record.usage_complete = False
+        return call_res.parsed, call_res.ok, call_res.error
 
     def apply_agent_output(
         self,
@@ -778,324 +1115,372 @@ class AuditAgent:
             ):
                 hard_error_eids.update(int(e) for e in f.edge_ids)
 
-        for iss in agent_output.issues:
-            action = iss.action
-            valid_eids = [eid for eid in iss.edge_ids if eid in allowed_edge_ids]
-            valid_pids = [pid for pid in iss.evidence_ids if pid in allowed_physical_ids]
-            target_gids: list[int] = []
-            if iss.graph_id is not None:
-                if iss.graph_id in allowed_graph_ids:
-                    target_gids = [iss.graph_id]
-                else:
-                    apply_res.rejected_actions.append(
-                        {"action": action, "reason": f"非法 graph_id={iss.graph_id}"}
-                    )
-                    continue
-            elif valid_eids:
-                gset: set[int] = set()
-                for eid in valid_eids:
-                    gset.update(edge_to_graphs.get(eid, []))
-                target_gids = sorted(gset)
+        # 两阶段顺序应用：先执行角色修正（REMOVE/KEEP_CONTEXT/PROMOTE/ACCEPT/MARK_UNRESOLVED），
+        # 并关闭已被清空全部攻击/待审边的良性子图，再按严重度优先受控执行 REQUERY / RESEED，
+        # 避免对刚剔除的良性子图发出无效 REQUERY 或引发反馈雪崩。
+        sev_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+        primary_issues = [
+            iss for iss in agent_output.issues if iss.action not in ("REQUERY", "RESEED")
+        ]
+        feedback_issues = sorted(
+            [iss for iss in agent_output.issues if iss.action in ("REQUERY", "RESEED")],
+            key=lambda iss: (0 if iss.action == "RESEED" else 1, sev_rank.get(iss.severity, 9)),
+        )
+        hard_error_gids: set[int] = {
+            int(f.graph_id) for f in det_report.findings if f.hard_error and f.graph_id is not None
+        }
+        touched_demote_gids: set[int] = set()
+        closed_gids: set[int] = set()
+        max_requeries_per_round = 4
+        max_reseeds_per_round = 2
 
-            if action in ("REMOVE_FROM_ATTACK", "KEEP_CONTEXT"):
-                if not valid_eids or not target_gids:
-                    apply_res.rejected_actions.append(
-                        {"action": action, "reason": "缺少合法的 graph_id 或 edge_id"}
-                    )
-                    continue
-                new_role = "REJECT" if action == "REMOVE_FROM_ATTACK" else "CONTEXT"
-                changed_any = False
-                for gid in target_gids:
+        for phase_idx, issue_batch in enumerate((primary_issues, feedback_issues)):
+            if phase_idx == 1 and touched_demote_gids:
+                for gid in sorted(touched_demote_gids):
+                    if gid in hard_error_gids:
+                        continue
+                    cur_members = self._store.list_graph_members(gid)
+                    if not any(str(m["role"]) in ("ATTACK", "DEFER") for m in cur_members):
+                        self._store.close_graph_as_rejected(
+                            run_id=self._run_id,
+                            graph_id=gid,
+                        )
+                        closed_gids.add(gid)
+
+            for iss in issue_batch:
+                action = iss.action
+                valid_eids = [eid for eid in iss.edge_ids if eid in allowed_edge_ids]
+                valid_pids = [pid for pid in iss.evidence_ids if pid in allowed_physical_ids]
+                target_gids: list[int] = []
+                if iss.graph_id is not None:
+                    if iss.graph_id in allowed_graph_ids:
+                        target_gids = [iss.graph_id]
+                    else:
+                        apply_res.rejected_actions.append(
+                            {"action": action, "reason": f"非法 graph_id={iss.graph_id}"}
+                        )
+                        continue
+                elif valid_eids:
+                    gset: set[int] = set()
                     for eid in valid_eids:
-                        res = self._store.apply_audit_member_role(
-                            run_id=self._run_id,
-                            graph_id=gid,
-                            edge_id=eid,
-                            new_role=new_role,
-                            reason=f"[audit-r{det_report.audit_round}] {iss.reason}",
-                            decision_id=decision_id,
-                        )
-                        if res["changed"]:
-                            changed_any = True
-                            if action == "REMOVE_FROM_ATTACK":
-                                apply_res.removed_from_attack += 1
-                            else:
-                                apply_res.kept_as_context += 1
-                persisted_issues.append(
-                    {
-                        "graph_id": target_gids[0] if len(target_gids) == 1 else None,
-                        "rule_id": f"AGENT_{iss.type}",
-                        "severity": iss.severity,
-                        "action": action,
-                        "status": "APPLIED" if changed_any else "NOOP",
-                        "reason": iss.reason,
-                        "edge_ids": valid_eids,
-                        "evidence_ids": valid_pids,
-                        "facts": {"target_graph_ids": target_gids, "new_role": new_role},
-                    }
-                )
+                        gset.update(edge_to_graphs.get(eid, []))
+                    target_gids = sorted(gset)
 
-            elif action == "PROMOTE_TO_ATTACK":
-                if not valid_eids or not target_gids:
-                    apply_res.rejected_actions.append(
-                        {"action": "PROMOTE_TO_ATTACK", "reason": "缺少合法的 graph_id 或 edge_id"}
-                    )
-                    continue
-                promoted_eids: list[int] = []
-                changed_any = False
-                for eid in valid_eids:
-                    if eid in hard_error_eids:
+                if action in ("REMOVE_FROM_ATTACK", "KEEP_CONTEXT"):
+                    if not valid_eids or not target_gids:
                         apply_res.rejected_actions.append(
-                            {
-                                "action": "PROMOTE_TO_ATTACK",
-                                "edge_id": eid,
-                                "reason": f"禁止晋升被 4.1 确定性硬错误阻断的边 (edge_id={eid})",
-                            }
+                            {"action": action, "reason": "缺少合法的 graph_id 或 edge_id"}
                         )
                         continue
-                    # 对待晋升边同步执行 4.1 证据硬校验，防止损坏/越界记录绕过校验
-                    ev_items = self._repo.get_evidence(eid, limit=50)["items"]
-                    verified_pids = [
-                        str(ev["physical_id"])
-                        for ev in ev_items
-                        if self._evidence_verifier.verify_edge_reference(eid, str(ev["physical_id"])).valid
-                    ]
-                    if not verified_pids:
-                        apply_res.rejected_actions.append(
-                            {
-                                "action": "PROMOTE_TO_ATTACK",
-                                "edge_id": eid,
-                                "reason": f"禁止晋升无合法可核验原始证据的边 (edge_id={eid})",
-                            }
-                        )
-                        continue
-                    promoted_eids.append(eid)
-                    valid_exportable_pids.update(verified_pids)
+                    new_role = "REJECT" if action == "REMOVE_FROM_ATTACK" else "CONTEXT"
+                    changed_any = False
                     for gid in target_gids:
-                        res = self._store.apply_audit_member_role(
-                            run_id=self._run_id,
-                            graph_id=gid,
-                            edge_id=eid,
-                            new_role="ATTACK",
-                            reason=f"[audit-r{det_report.audit_round}:promote] {iss.reason}",
-                            decision_id=decision_id,
-                        )
-                        if res["changed"]:
-                            changed_any = True
-                            apply_res.promoted_to_attack += 1
-                if promoted_eids:
+                        for eid in valid_eids:
+                            res = self._store.apply_audit_member_role(
+                                run_id=self._run_id,
+                                graph_id=gid,
+                                edge_id=eid,
+                                new_role=new_role,
+                                reason=f"[audit-r{det_report.audit_round}] {iss.reason}",
+                                decision_id=decision_id,
+                            )
+                            if res["changed"]:
+                                changed_any = True
+                                touched_demote_gids.add(gid)
+                                if action == "REMOVE_FROM_ATTACK":
+                                    apply_res.removed_from_attack += 1
+                                else:
+                                    apply_res.kept_as_context += 1
                     persisted_issues.append(
                         {
                             "graph_id": target_gids[0] if len(target_gids) == 1 else None,
                             "rule_id": f"AGENT_{iss.type}",
                             "severity": iss.severity,
-                            "action": "PROMOTE_TO_ATTACK",
+                            "action": action,
                             "status": "APPLIED" if changed_any else "NOOP",
                             "reason": iss.reason,
-                            "edge_ids": promoted_eids,
+                            "edge_ids": valid_eids,
                             "evidence_ids": valid_pids,
-                            "facts": {"target_graph_ids": target_gids, "new_role": "ATTACK"},
+                            "facts": {"target_graph_ids": target_gids, "new_role": new_role},
                         }
                     )
 
-            elif action == "REQUERY":
-                q = dict(iss.query or {})
-                q_gid_raw = q.get("graph_id", iss.graph_id)
-                q_aid_raw = q.get("anchor_edge_id", valid_eids[0] if valid_eids else None)
-                direction = str(q.get("direction", "backward")).strip().lower()
-                template = str(q.get("template", "AUTO")).strip().upper()
-                try:
-                    q_aid = int(q_aid_raw) if q_aid_raw is not None else None
-                except (TypeError, ValueError):
-                    q_aid = None
-                if q_gid_raw is None and q_aid is not None and q_aid in edge_to_graphs:
-                    q_gid_raw = edge_to_graphs[q_aid][0]
-                try:
-                    q_gid = int(q_gid_raw) if q_gid_raw is not None else None
-                except (TypeError, ValueError):
-                    q_gid = None
+                elif action == "PROMOTE_TO_ATTACK":
+                    if not valid_eids or not target_gids:
+                        apply_res.rejected_actions.append(
+                            {"action": "PROMOTE_TO_ATTACK", "reason": "缺少合法的 graph_id 或 edge_id"}
+                        )
+                        continue
+                    promoted_eids: list[int] = []
+                    changed_any = False
+                    for eid in valid_eids:
+                        if eid in hard_error_eids:
+                            apply_res.rejected_actions.append(
+                                {
+                                    "action": "PROMOTE_TO_ATTACK",
+                                    "edge_id": eid,
+                                    "reason": f"禁止晋升被 4.1 确定性硬错误阻断的边 (edge_id={eid})",
+                                }
+                            )
+                            continue
+                        # 对待晋升边同步执行 4.1 证据硬校验，防止损坏/越界记录绕过校验
+                        ev_items = self._repo.get_evidence(eid, limit=50)["items"]
+                        verified_pids = [
+                            str(ev["physical_id"])
+                            for ev in ev_items
+                            if self._evidence_verifier.verify_edge_reference(eid, str(ev["physical_id"])).valid
+                        ]
+                        if not verified_pids:
+                            apply_res.rejected_actions.append(
+                                {
+                                    "action": "PROMOTE_TO_ATTACK",
+                                    "edge_id": eid,
+                                    "reason": f"禁止晋升无合法可核验原始证据的边 (edge_id={eid})",
+                                }
+                            )
+                            continue
+                        promoted_eids.append(eid)
+                        valid_exportable_pids.update(verified_pids)
+                        for gid in target_gids:
+                            res = self._store.apply_audit_member_role(
+                                run_id=self._run_id,
+                                graph_id=gid,
+                                edge_id=eid,
+                                new_role="ATTACK",
+                                reason=f"[audit-r{det_report.audit_round}:promote] {iss.reason}",
+                                decision_id=decision_id,
+                            )
+                            if res["changed"]:
+                                changed_any = True
+                                apply_res.promoted_to_attack += 1
+                    if promoted_eids:
+                        persisted_issues.append(
+                            {
+                                "graph_id": target_gids[0] if len(target_gids) == 1 else None,
+                                "rule_id": f"AGENT_{iss.type}",
+                                "severity": iss.severity,
+                                "action": "PROMOTE_TO_ATTACK",
+                                "status": "APPLIED" if changed_any else "NOOP",
+                                "reason": iss.reason,
+                                "edge_ids": promoted_eids,
+                                "evidence_ids": valid_pids,
+                                "facts": {"target_graph_ids": target_gids, "new_role": "ATTACK"},
+                            }
+                        )
 
-                if q_gid is None or q_gid not in allowed_graph_ids or q_aid is None or q_aid not in allowed_edge_ids:
-                    apply_res.rejected_actions.append(
-                        {"action": "REQUERY", "reason": f"缺少合法 graph_id/anchor_edge_id: {q}"}
+                elif action == "REQUERY":
+                    if apply_res.requery_enqueued >= max_requeries_per_round:
+                        apply_res.rejected_actions.append(
+                            {"action": "REQUERY", "reason": f"已达单轮 REQUERY 上限 ({max_requeries_per_round})"}
+                        )
+                        continue
+                    q = dict(iss.query or {})
+                    q_gid_raw = q.get("graph_id", iss.graph_id)
+                    q_aid_raw = q.get("anchor_edge_id", valid_eids[0] if valid_eids else None)
+                    direction = str(q.get("direction", "backward")).strip().lower()
+                    template = str(q.get("template", "AUTO")).strip().upper()
+                    try:
+                        q_aid = int(q_aid_raw) if q_aid_raw is not None else None
+                    except (TypeError, ValueError):
+                        q_aid = None
+                    if q_gid_raw is None and q_aid is not None and q_aid in edge_to_graphs:
+                        q_gid_raw = edge_to_graphs[q_aid][0]
+                    try:
+                        q_gid = int(q_gid_raw) if q_gid_raw is not None else None
+                    except (TypeError, ValueError):
+                        q_gid = None
+
+                    if q_gid is None or q_gid not in allowed_graph_ids or q_aid is None or q_aid not in allowed_edge_ids:
+                        apply_res.rejected_actions.append(
+                            {"action": "REQUERY", "reason": f"缺少合法 graph_id/anchor_edge_id: {q}"}
+                        )
+                        continue
+                    if q_gid in closed_gids:
+                        apply_res.rejected_actions.append(
+                            {"action": "REQUERY", "reason": f"子图 {q_gid} 已被本轮审计清空并关闭，跳过 REQUERY"}
+                        )
+                        continue
+                    if direction not in ("backward", "forward", "both"):
+                        direction = "backward"
+                    if template != "AUTO" and template not in ALL_TEMPLATES:
+                        template = "AUTO"
+
+                    ent_id = int(q["entity_id"]) if q.get("entity_id") is not None else None
+                    ts_us = int(q["time_start_us"]) if q.get("time_start_us") is not None else None
+                    te_us = int(q["time_end_us"]) if q.get("time_end_us") is not None else None
+                    cursor = str(q["cursor"]) if q.get("cursor") else None
+
+                    dkey = make_task_dedup_key(
+                        graph_id=self._store.resolve_canonical_graph_id(q_gid),
+                        anchor_edge_id=q_aid,
+                        direction=direction,
+                        template=template,
+                        entity_id=ent_id,
+                        time_start_us=ts_us,
+                        time_end_us=te_us,
+                        cursor=cursor,
                     )
-                    continue
-                if direction not in ("backward", "forward", "both"):
-                    direction = "backward"
-                if template != "AUTO" and template not in ALL_TEMPLATES:
-                    template = "AUTO"
+                    if dkey in seen_requery_keys:
+                        apply_res.rejected_actions.append(
+                            {"action": "REQUERY", "reason": f"重复 REQUERY 已去重跳过 ({dkey})"}
+                        )
+                        continue
 
-                ent_id = int(q["entity_id"]) if q.get("entity_id") is not None else None
-                ts_us = int(q["time_start_us"]) if q.get("time_start_us") is not None else None
-                te_us = int(q["time_end_us"]) if q.get("time_end_us") is not None else None
-                cursor = str(q["cursor"]) if q.get("cursor") else None
-
-                dkey = make_task_dedup_key(
-                    graph_id=self._store.resolve_canonical_graph_id(q_gid),
-                    anchor_edge_id=q_aid,
-                    direction=direction,
-                    template=template,
-                    entity_id=ent_id,
-                    time_start_us=ts_us,
-                    time_end_us=te_us,
-                    cursor=cursor,
-                )
-                if dkey in seen_requery_keys:
-                    apply_res.rejected_actions.append(
-                        {"action": "REQUERY", "reason": f"重复 REQUERY 已去重跳过 ({dkey})"}
+                    tid, err = self._state_manager.enqueue_task(
+                        graph_id=q_gid,
+                        anchor_edge_id=q_aid,
+                        direction=direction,
+                        template=template,
+                        depth=1,
+                        priority=95.0,
+                        entity_id=ent_id,
+                        time_start_us=ts_us,
+                        time_end_us=te_us,
+                        cursor=cursor,
+                        task_source="audit_requery",
                     )
-                    continue
+                    if tid is None:
+                        apply_res.rejected_actions.append(
+                            {"action": "REQUERY", "reason": err or "任务已存在或校验未通过"}
+                        )
+                        continue
 
-                tid, err = self._state_manager.enqueue_task(
-                    graph_id=q_gid,
-                    anchor_edge_id=q_aid,
-                    direction=direction,
-                    template=template,
-                    depth=1,
-                    priority=95.0,
-                    entity_id=ent_id,
-                    time_start_us=ts_us,
-                    time_end_us=te_us,
-                    cursor=cursor,
-                    task_source="audit_requery",
-                )
-                if tid is None:
-                    apply_res.rejected_actions.append(
-                        {"action": "REQUERY", "reason": err or "任务已存在或校验未通过"}
-                    )
-                    continue
-
-                seen_requery_keys.add(dkey)
-                self._store.reactivate_graph_for_requery(run_id=self._run_id, graph_id=q_gid)
-                apply_res.requery_enqueued += 1
-                apply_res.requery_keys_added.append(dkey)
-                persisted_issues.append(
-                    {
-                        "graph_id": q_gid,
-                        "rule_id": f"AGENT_{iss.type}",
-                        "severity": iss.severity,
-                        "action": "REQUERY",
-                        "status": "ENQUEUED",
-                        "reason": iss.reason,
-                        "edge_ids": [q_aid],
-                        "evidence_ids": valid_pids,
-                        "query": {
-                            "task_id": tid,
+                    seen_requery_keys.add(dkey)
+                    self._store.reactivate_graph_for_requery(run_id=self._run_id, graph_id=q_gid)
+                    apply_res.requery_enqueued += 1
+                    apply_res.requery_keys_added.append(dkey)
+                    persisted_issues.append(
+                        {
                             "graph_id": q_gid,
-                            "anchor_edge_id": q_aid,
-                            "direction": direction,
-                            "template": template,
-                        },
-                    }
-                )
+                            "rule_id": f"AGENT_{iss.type}",
+                            "severity": iss.severity,
+                            "action": "REQUERY",
+                            "status": "ENQUEUED",
+                            "reason": iss.reason,
+                            "edge_ids": [q_aid],
+                            "evidence_ids": valid_pids,
+                            "query": {
+                                "task_id": tid,
+                                "graph_id": q_gid,
+                                "anchor_edge_id": q_aid,
+                                "direction": direction,
+                                "template": template,
+                            },
+                        }
+                    )
 
-            elif action == "RESEED":
-                q = dict(iss.query or {})
-                pool = str(q.get("pool") or "ALL").strip().upper()
-                if pool != "ALL" and pool not in POOL_ORDER:
-                    pool = "ALL"
-                filters: dict[str, Any] = {}
-                if q.get("host_id") is not None:
-                    try:
-                        filters["host_id"] = int(q["host_id"])
-                    except (TypeError, ValueError):
-                        pass
-                if q.get("host"):
-                    filters["host"] = str(q["host"]).strip()
-                if q.get("entity_id") is not None:
-                    try:
-                        filters["entity_id"] = int(q["entity_id"])
-                    except (TypeError, ValueError):
-                        pass
-                if isinstance(q.get("relations"), list):
-                    rels = [str(r).strip().upper() for r in q["relations"] if str(r).strip()]
-                    if rels:
-                        filters["relations"] = rels
-                ts_us = q.get("time_start_us")
-                te_us = q.get("time_end_us")
-                if ts_us is not None or te_us is not None:
-                    try:
-                        filters["time_range"] = (
-                            int(ts_us) if ts_us is not None else None,
-                            int(te_us) if te_us is not None else None,
+                elif action == "RESEED":
+                    if len(apply_res.reseed_requests) >= max_reseeds_per_round:
+                        apply_res.rejected_actions.append(
+                            {"action": "RESEED", "reason": f"已达单轮 RESEED 上限 ({max_reseeds_per_round})"}
                         )
-                    except (TypeError, ValueError):
-                        pass
+                        continue
+                    q = dict(iss.query or {})
+                    pool = str(q.get("pool") or "ALL").strip().upper()
+                    if pool != "ALL" and pool not in POOL_ORDER:
+                        pool = "ALL"
+                    filters: dict[str, Any] = {}
+                    if q.get("host_id") is not None:
+                        try:
+                            filters["host_id"] = int(q["host_id"])
+                        except (TypeError, ValueError):
+                            pass
+                    if q.get("host"):
+                        filters["host"] = str(q["host"]).strip()
+                    if q.get("entity_id") is not None:
+                        try:
+                            filters["entity_id"] = int(q["entity_id"])
+                        except (TypeError, ValueError):
+                            pass
+                    if isinstance(q.get("relations"), list):
+                        rels = [str(r).strip().upper() for r in q["relations"] if str(r).strip()]
+                        if rels:
+                            filters["relations"] = rels
+                    ts_us = q.get("time_start_us")
+                    te_us = q.get("time_end_us")
+                    if ts_us is not None or te_us is not None:
+                        try:
+                            filters["time_range"] = (
+                                int(ts_us) if ts_us is not None else None,
+                                int(te_us) if te_us is not None else None,
+                            )
+                        except (TypeError, ValueError):
+                            pass
 
-                rkey = make_reseed_dedup_key({"pool": pool, **q})
-                if rkey in seen_reseed_keys:
-                    apply_res.rejected_actions.append(
-                        {"action": "RESEED", "reason": f"重复 RESEED 条件已去重跳过 ({rkey})"}
-                    )
-                    continue
-                seen_reseed_keys.add(rkey)
-                req = {"pool": pool, "filters": filters, "dedup_key": rkey, "reason": iss.reason}
-                apply_res.reseed_requests.append(req)
-                apply_res.reseed_keys_added.append(rkey)
-                persisted_issues.append(
-                    {
-                        "graph_id": target_gids[0] if len(target_gids) == 1 else None,
-                        "rule_id": f"AGENT_{iss.type}",
-                        "severity": iss.severity,
-                        "action": "RESEED",
-                        "status": "QUEUED",
-                        "reason": iss.reason,
-                        "edge_ids": valid_eids,
-                        "evidence_ids": valid_pids,
-                        "query": req,
-                    }
-                )
-
-            elif action == "ACCEPT":
-                blocked_accept = (
-                    (has_hard_errors and (
-                        set(valid_eids) & set(det_report.blocked_edge_ids)
-                        or set(valid_eids) & hard_error_eids
-                        or set(valid_pids) & set(det_report.blocked_physical_ids)
-                    ))
-                    or any(
-                        not any(
-                            self._evidence_verifier.verify_edge_reference(eid, str(ev["physical_id"])).valid
-                            for ev in self._repo.get_evidence(eid, limit=50)["items"]
+                    rkey = make_reseed_dedup_key({"pool": pool, **q})
+                    if rkey in seen_reseed_keys:
+                        apply_res.rejected_actions.append(
+                            {"action": "RESEED", "reason": f"重复 RESEED 条件已去重跳过 ({rkey})"}
                         )
-                        for eid in valid_eids
+                        continue
+                    seen_reseed_keys.add(rkey)
+                    req = {"pool": pool, "filters": filters, "dedup_key": rkey, "reason": iss.reason}
+                    apply_res.reseed_requests.append(req)
+                    apply_res.reseed_keys_added.append(rkey)
+                    persisted_issues.append(
+                        {
+                            "graph_id": target_gids[0] if len(target_gids) == 1 else None,
+                            "rule_id": f"AGENT_{iss.type}",
+                            "severity": iss.severity,
+                            "action": "RESEED",
+                            "status": "QUEUED",
+                            "reason": iss.reason,
+                            "edge_ids": valid_eids,
+                            "evidence_ids": valid_pids,
+                            "query": req,
+                        }
                     )
-                )
-                if blocked_accept:
-                    apply_res.rejected_actions.append(
-                        {"action": "ACCEPT", "reason": "禁止 ACCEPT 覆盖工具硬错误阻断对象或无效证据边"}
-                    )
-                    continue
-                apply_res.accepted_issues += 1
-                persisted_issues.append(
-                    {
-                        "graph_id": target_gids[0] if len(target_gids) == 1 else None,
-                        "rule_id": f"AGENT_{iss.type}",
-                        "severity": iss.severity,
-                        "action": "ACCEPT",
-                        "status": "ACCEPTED",
-                        "reason": iss.reason,
-                        "edge_ids": valid_eids,
-                        "evidence_ids": valid_pids,
-                    }
-                )
 
-            elif action == "MARK_UNRESOLVED":
-                apply_res.marked_unresolved += 1
-                if iss.reason not in apply_res.unresolved_questions:
-                    apply_res.unresolved_questions.append(iss.reason)
-                persisted_issues.append(
-                    {
-                        "graph_id": target_gids[0] if len(target_gids) == 1 else None,
-                        "rule_id": f"AGENT_{iss.type}",
-                        "severity": iss.severity,
-                        "action": "MARK_UNRESOLVED",
-                        "status": "UNRESOLVED",
-                        "reason": iss.reason,
-                        "edge_ids": valid_eids,
-                        "evidence_ids": valid_pids,
-                    }
-                )
+                elif action == "ACCEPT":
+                    blocked_accept = (
+                        (has_hard_errors and (
+                            set(valid_eids) & set(det_report.blocked_edge_ids)
+                            or set(valid_eids) & hard_error_eids
+                            or set(valid_pids) & set(det_report.blocked_physical_ids)
+                        ))
+                        or any(
+                            not any(
+                                self._evidence_verifier.verify_edge_reference(eid, str(ev["physical_id"])).valid
+                                for ev in self._repo.get_evidence(eid, limit=50)["items"]
+                            )
+                            for eid in valid_eids
+                        )
+                    )
+                    if blocked_accept:
+                        apply_res.rejected_actions.append(
+                            {"action": "ACCEPT", "reason": "禁止 ACCEPT 覆盖工具硬错误阻断对象或无效证据边"}
+                        )
+                        continue
+                    apply_res.accepted_issues += 1
+                    persisted_issues.append(
+                        {
+                            "graph_id": target_gids[0] if len(target_gids) == 1 else None,
+                            "rule_id": f"AGENT_{iss.type}",
+                            "severity": iss.severity,
+                            "action": "ACCEPT",
+                            "status": "ACCEPTED",
+                            "reason": iss.reason,
+                            "edge_ids": valid_eids,
+                            "evidence_ids": valid_pids,
+                        }
+                    )
+
+                elif action == "MARK_UNRESOLVED":
+                    apply_res.marked_unresolved += 1
+                    if iss.reason not in apply_res.unresolved_questions:
+                        apply_res.unresolved_questions.append(iss.reason)
+                    persisted_issues.append(
+                        {
+                            "graph_id": target_gids[0] if len(target_gids) == 1 else None,
+                            "rule_id": f"AGENT_{iss.type}",
+                            "severity": iss.severity,
+                            "action": "MARK_UNRESOLVED",
+                            "status": "UNRESOLVED",
+                            "reason": iss.reason,
+                            "edge_ids": valid_eids,
+                            "evidence_ids": valid_pids,
+                        }
+                    )
 
         if persisted_issues:
             self._store.append_audit_issues(
@@ -1133,8 +1518,10 @@ class AuditAgent:
         scenario_deadline: float | None = None,
         scenario_cost_cap: float | None = None,
         output_path: Path | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> tuple[AuditRunRecord, AuditApplyResult]:
-        """执行一轮独立 Audit Agent 核验与受控应用；预算不足时降级为确定性结果。"""
+        """执行一轮独立 Audit Agent 核验与受控应用；多批次支持受控并发，预算不足时降级为确定性结果。"""
+        now_fn = clock or time.monotonic
         t0 = time.monotonic()
         record = AuditRunRecord(
             scenario_id=det_report.scenario_id,
@@ -1149,7 +1536,7 @@ class AuditAgent:
         )
 
         # 预算/时间耗尽或模型不可用：跳过模型调用，直接保留确定性审计结果并标记 PARTIAL
-        deadline_hit = scenario_deadline is not None and time.monotonic() >= scenario_deadline
+        deadline_hit = scenario_deadline is not None and now_fn() >= scenario_deadline
         if remaining_calls <= 0 or deadline_hit or not self._client.is_available:
             reason = (
                 "DEADLINE_REACHED"
@@ -1217,18 +1604,51 @@ class AuditAgent:
         )
         batch_size = max(1, int(self._config.audit.graphs_per_batch))
         max_batches = max(1, int(self._config.audit.max_batches_per_round))
-        all_chunks = (
-            [ordered_graphs[i : i + batch_size] for i in range(0, len(ordered_graphs), batch_size)]
-            if ordered_graphs
-            else [[]]
-        )
+        if ordered_graphs:
+            # 按优先级顺序做均衡分块（例如 13 图按上限 8 拆为 [7, 6] 而非 [8, 5]/[12, 1]），
+            # 消除并发审计时的单批长尾延迟与超时风险。
+            num_chunks = (len(ordered_graphs) + batch_size - 1) // batch_size
+            base_sz, rem = divmod(len(ordered_graphs), num_chunks)
+            all_chunks: list[list[dict[str, Any]]] = []
+            cursor = 0
+            for i in range(num_chunks):
+                sz = base_sz + (1 if i < rem else 0)
+                all_chunks.append(ordered_graphs[cursor : cursor + sz])
+                cursor += sz
+        else:
+            all_chunks = [[]]
         # 保障包含 ATTACK 边或硬错误的批次绝不被 max_batches 截断
         last_mandatory_idx = -1
         for idx, ch in enumerate(all_chunks):
             if any(int(g["graph_id"]) in must_audit_gids for g in ch):
                 last_mandatory_idx = idx
         effective_batch_count = max(min(len(all_chunks), max_batches), last_mandatory_idx + 1)
-        batches = all_chunks[:effective_batch_count]
+        raw_batches = all_chunks[:effective_batch_count]
+
+        # 字符预算自适应拆分：单批若包含 >=2 个子图且序列化超过 44,000 字符，自动对半拆分并行执行，
+        # 优先在 1 批内保持全局跨图对比视野，同时杜绝超大 Prompt 触发 API 超时导致 Audit 失败（TA=0）。
+        max_batch_chars = 44_000
+        batches: list[list[dict[str, Any]]] = []
+        pending_split = list(raw_batches)
+        while pending_split:
+            ch = pending_split.pop(0)
+            if len(ch) >= 2:
+                est_payload, _, _, _ = self.build_independent_payload(
+                    det_report,
+                    graphs_subset=ch,
+                    members_by_graph_in=members_by_graph,
+                    links_by_graph_in=links_by_graph,
+                    meta_by_graph_in=meta_by_graph,
+                    all_ordered_graphs=ordered_graphs,
+                    batch_index=0,
+                    total_batches=1,
+                )
+                if len(json.dumps(est_payload, ensure_ascii=False)) > max_batch_chars:
+                    mid = len(ch) // 2
+                    pending_split.insert(0, ch[mid:])
+                    pending_split.insert(0, ch[:mid])
+                    continue
+            batches.append(ch)
 
         merged_issues: list[AuditAgentIssue] = []
         merged_steps: list[AuditAttackStep] = []
@@ -1245,8 +1665,10 @@ class AuditAgent:
         batches_succeeded = 0
         last_err: str | None = None
         calls_left = int(remaining_calls)
+        max_workers = max(1, int(self._config.audit.max_concurrency))
 
-        for b_idx, chunk in enumerate(batches):
+        b_idx = 0
+        while b_idx < len(batches):
             if b_idx > 0:
                 if calls_left <= 0:
                     record.warnings.append(
@@ -1254,60 +1676,102 @@ class AuditAgent:
                     )
                     worst_verdict = "FAILED" if worst_verdict == "FAILED" else "PARTIAL"
                     break
-                if scenario_deadline is not None and time.monotonic() >= scenario_deadline:
+                if scenario_deadline is not None and now_fn() >= scenario_deadline:
                     record.warnings.append(
                         f"审计分批 {b_idx + 1}/{len(batches)} 因时间预算耗尽跳过"
                     )
                     worst_verdict = "FAILED" if worst_verdict == "FAILED" else "PARTIAL"
                     break
 
-            payload, allowed_gids, allowed_eids, allowed_pids = self.build_independent_payload(
-                det_report,
-                graphs_subset=chunk,
-                members_by_graph_in=members_by_graph,
-                links_by_graph_in=links_by_graph,
-                meta_by_graph_in=meta_by_graph,
-                batch_index=b_idx,
-                total_batches=len(batches),
-            )
-            all_allowed_gids.update(allowed_gids)
-            all_allowed_eids.update(allowed_eids)
-            all_allowed_pids.update(allowed_pids)
+            wave_k = min(max_workers, len(batches) - b_idx, max(1, calls_left))
+            wave_specs: list[tuple[int, dict[str, Any], set[int], set[int], set[str]]] = []
+            for offset in range(wave_k):
+                idx = b_idx + offset
+                payload, allowed_gids, allowed_eids, allowed_pids = self.build_independent_payload(
+                    det_report,
+                    graphs_subset=batches[idx],
+                    members_by_graph_in=members_by_graph,
+                    links_by_graph_in=links_by_graph,
+                    meta_by_graph_in=meta_by_graph,
+                    all_ordered_graphs=ordered_graphs,
+                    batch_index=idx,
+                    total_batches=len(batches),
+                )
+                all_allowed_gids.update(allowed_gids)
+                all_allowed_eids.update(allowed_eids)
+                all_allowed_pids.update(allowed_pids)
+                wave_specs.append((idx, payload, allowed_gids, allowed_eids, allowed_pids))
 
-            calls_before = record.model_calls
-            parsed_batch, ok, err = self._call_model_with_repair(
-                payload=payload,
-                allowed_graph_ids=allowed_gids,
-                allowed_edge_ids=allowed_eids,
-                allowed_physical_ids=allowed_pids,
-                record=record,
-                scenario_deadline=scenario_deadline,
-                scenario_cost_cap=scenario_cost_cap,
-            )
-            calls_left = max(0, calls_left - (record.model_calls - calls_before))
-            if not ok or parsed_batch is None:
-                last_err = err
-                record.warnings.append(f"审计分批 {b_idx + 1}/{len(batches)} 调用失败: {err}")
-                worst_verdict = "FAILED" if det_report.status == "FAILED" else "PARTIAL"
-                continue
+            wave_results: dict[int, _AuditBatchCallResult] = {}
+            if len(wave_specs) == 1:
+                idx, payload, allowed_gids, allowed_eids, allowed_pids = wave_specs[0]
+                wave_results[idx] = self._call_model_with_repair_standalone(
+                    scenario_id=record.scenario_id,
+                    payload=payload,
+                    allowed_graph_ids=allowed_gids,
+                    allowed_edge_ids=allowed_eids,
+                    allowed_physical_ids=allowed_pids,
+                    scenario_deadline=scenario_deadline,
+                    scenario_cost_cap=scenario_cost_cap,
+                )
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=len(wave_specs),
+                    thread_name_prefix="audit-worker",
+                ) as executor:
+                    fut_map = {
+                        executor.submit(
+                            self._call_model_with_repair_standalone,
+                            scenario_id=record.scenario_id,
+                            payload=payload,
+                            allowed_graph_ids=allowed_gids,
+                            allowed_edge_ids=allowed_eids,
+                            allowed_physical_ids=allowed_pids,
+                            scenario_deadline=scenario_deadline,
+                            scenario_cost_cap=scenario_cost_cap,
+                        ): idx
+                        for idx, payload, allowed_gids, allowed_eids, allowed_pids in wave_specs
+                    }
+                    for fut, idx in fut_map.items():
+                        wave_results[idx] = fut.result()
 
-            batches_succeeded += 1
-            audited_gids.update(allowed_gids)
-            if verdict_severity[parsed_batch.verdict] > verdict_severity[worst_verdict]:
-                worst_verdict = parsed_batch.verdict
-            if parsed_batch.summary:
-                merged_summaries.append(parsed_batch.summary)
-            merged_issues.extend(parsed_batch.issues)
-            for st in parsed_batch.attack_steps:
-                sid = st.step_id
-                if sid in seen_step_ids:
-                    sid = f"B{b_idx + 1}_{sid}"
-                    st = st.model_copy(update={"step_id": sid})
-                seen_step_ids.add(sid)
-                merged_steps.append(st)
-            for q in parsed_batch.unresolved_questions:
-                if q and q.strip() and q.strip() not in merged_questions:
-                    merged_questions.append(q.strip())
+            for idx, _, allowed_gids, _, _ in wave_specs:
+                call_res = wave_results[idx]
+                record.model_calls += call_res.model_calls
+                record.prompt_tokens += call_res.prompt_tokens
+                record.completion_tokens += call_res.completion_tokens
+                record.reasoning_tokens += call_res.reasoning_tokens
+                record.cost_cny = round(record.cost_cny + call_res.cost_cny, 6)
+                if not call_res.usage_complete:
+                    record.usage_complete = False
+                calls_left = max(0, calls_left - call_res.model_calls)
+
+                if not call_res.ok or call_res.parsed is None:
+                    last_err = call_res.error
+                    record.warnings.append(f"审计分批 {idx + 1}/{len(batches)} 调用失败: {call_res.error}")
+                    worst_verdict = "FAILED" if det_report.status == "FAILED" else "PARTIAL"
+                    continue
+
+                parsed_batch = call_res.parsed
+                batches_succeeded += 1
+                audited_gids.update(allowed_gids)
+                if verdict_severity[parsed_batch.verdict] > verdict_severity[worst_verdict]:
+                    worst_verdict = parsed_batch.verdict
+                if parsed_batch.summary:
+                    merged_summaries.append(parsed_batch.summary)
+                merged_issues.extend(parsed_batch.issues)
+                for st in parsed_batch.attack_steps:
+                    sid = st.step_id
+                    if sid in seen_step_ids:
+                        sid = f"B{idx + 1}_{sid}"
+                        st = st.model_copy(update={"step_id": sid})
+                    seen_step_ids.add(sid)
+                    merged_steps.append(st)
+                for q in parsed_batch.unresolved_questions:
+                    if q and q.strip() and q.strip() not in merged_questions:
+                        merged_questions.append(q.strip())
+
+            b_idx += wave_k
 
         if batches_succeeded == 0:
             record.status = "FAILED" if det_report.status == "FAILED" else "PARTIAL"

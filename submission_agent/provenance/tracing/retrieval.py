@@ -20,7 +20,6 @@ from submission_agent.provenance.storage.repository import MAX_LIMIT, Provenance
 from submission_agent.provenance.tracing.models import (
     CausalCandidate,
     EvidenceStrength,
-    FactKind,
     IdentityStrength,
     RetrievalResponse,
     TimeRelation,
@@ -73,6 +72,49 @@ _COMMON_SYSTEM_DLL_PREFIXES = (
     "/usr/lib/",
     "/lib64/",
     "/usr/lib64/",
+)
+_SESSION_BOUNDARY_PROCS = frozenset(
+    {
+        "login",
+        "sshd",
+        "sshd-session",
+        "su",
+        "sudo",
+        "systemd",
+    }
+)
+_SHELL_OR_SCRIPT_WRITERS = frozenset(
+    {
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "python",
+        "python3",
+        "python.exe",
+        "curl",
+        "curl.exe",
+        "wget",
+        "certutil.exe",
+        "bitsadmin.exe",
+    }
+)
+_NONSTANDARD_WRITER_MARKERS = (
+    "\\downloads\\",
+    "\\appdata\\local\\temp\\",
+    "\\windows\\temp\\",
+    "\\users\\public\\",
+    "\\programdata\\",
+    "/tmp/",
+    "/dev/shm/",
+    "/var/tmp/",
+    "/usr/local/bin/",
 )
 
 _EVIDENCE_ROLE_RANK = {
@@ -351,6 +393,62 @@ class CausalRetriever:
         a_end = anchor_edge.get("end_us") if anchor_edge else None
         a_prec = anchor_edge.get("precision_us") if anchor_edge else None
 
+        # 通用文件来源溯源富化：对 READ_FILE 候选批量检查该文件实体是否曾被其他进程创建/写入，
+        # 帮助 Trace 识别“受控/被劫持进程读取近期由 Shell 或非常规进程植入的载荷文件”并沿 FILE_HISTORY 回溯。
+        prior_write_by_read_eid: dict[int, tuple[dict[str, Any], bool]] = {}
+        read_edges = [
+            (eid, edges_map[eid])
+            for eid in best_by_eid
+            if eid in edges_map and edges_map[eid].get("relation") == "READ_FILE"
+        ]
+        if read_edges:
+            file_writes_cache: dict[int, list[dict[str, Any]]] = {}
+            writer_ent_ids: set[int] = set()
+            for _, red in read_edges[:24]:
+                fid = int(red["object_id"])
+                if fid not in file_writes_cache:
+                    file_writes_cache[fid] = self._repo.find_by_object(
+                        fid, relations=list(FILE_WRITE_RELATIONS), limit=6
+                    )["items"]
+                for wed in file_writes_cache[fid]:
+                    writer_ent_ids.add(int(wed["subject_id"]))
+            writer_ents = self._repo.get_entities_batch(sorted(writer_ent_ids)) if writer_ent_ids else {}
+            for reid, red in read_edges[:24]:
+                fid = int(red["object_id"])
+                r_ts = red.get("start_us")
+                r_subj = int(red["subject_id"])
+                best_w: dict[str, Any] | None = None
+                for wed in file_writes_cache.get(fid, ()):
+                    if int(wed["subject_id"]) == r_subj:
+                        continue
+                    w_ts = wed.get("start_us")
+                    if r_ts is not None and w_ts is not None and int(w_ts) > int(r_ts) + DEFAULT_ORDER_TOLERANCE_US:
+                        continue
+                    if best_w is None or (w_ts or 0) > (best_w.get("start_us") or 0):
+                        best_w = wed
+                if best_w is not None:
+                    went = writer_ents.get(int(best_w["subject_id"]))
+                    wname = str((went.get("display_name") or went.get("canonical_key")) if went else best_w["subject_id"])
+                    wlow = wname.lower()
+                    wbase = wlow.replace("\\", "/").rsplit("/", 1)[-1]
+                    is_susp_writer = wbase in _SHELL_OR_SCRIPT_WRITERS or any(
+                        m in wlow for m in _NONSTANDARD_WRITER_MARKERS
+                    )
+                    delta_s = (
+                        round((int(r_ts) - int(best_w["start_us"])) / 1_000_000.0, 1)
+                        if (r_ts is not None and best_w.get("start_us") is not None)
+                        else None
+                    )
+                    prior_write_by_read_eid[reid] = (
+                        {
+                            "write_edge_id": int(best_w["edge_id"]),
+                            "relation": str(best_w["relation"]),
+                            "writer": wname,
+                            "delta_sec": delta_s,
+                        },
+                        is_susp_writer,
+                    )
+
         candidates: list[CausalCandidate] = []
         rejected_ooo = 0
 
@@ -392,11 +490,30 @@ class CausalRetriever:
             if time_rel == "UNKNOWN_TIME":
                 cand_warns.append("时间缺失，按弱时间关联保留")
 
+            compact_ed_attrs = _compact_attrs(ed.get("attrs"))
+            eff_is_strong = bool(spec.get("is_strong_anchor", False))
+            eff_reason = spec["relation_reason"]
+            pw_bonus = 0.0
+            if eid in prior_write_by_read_eid:
+                pw_info, is_susp_writer = prior_write_by_read_eid[eid]
+                compact_ed_attrs["prior_file_write"] = pw_info
+                if is_susp_writer:
+                    pw_bonus = 0.24
+                    eff_is_strong = True
+                    eff_reason = (
+                        f"{eff_reason}；该文件先前由 {pw_info['writer']} "
+                        f"{pw_info['relation']} (edge_id={pw_info['write_edge_id']}, "
+                        f"delta={pw_info['delta_sec']}s)"
+                    )
+                else:
+                    pw_bonus = 0.06
+
             raw_priority = (
                 0.35 * id_score
                 + 0.25 * time_score
                 + 0.20 * risk_norm
                 + 0.20 * q_rel
+                + pw_bonus
                 - hub_pen
             )
             priority = round(max(0.0, min(100.0, raw_priority * 100.0)), 2)
@@ -423,7 +540,7 @@ class CausalRetriever:
                     flow_id=ed.get("flow_id"),
                     outcome=ed.get("outcome", "unknown"),
                     resolution_status=ed.get("resolution_status", "RESOLVED"),
-                    attrs=_compact_attrs(ed.get("attrs")),
+                    attrs=compact_ed_attrs,
                     evidence_physical_ids=ev_pids,
                     evidence_count=len(ev_pids),
                     direction=eff_dir,
@@ -433,12 +550,12 @@ class CausalRetriever:
                     identity_strength=id_strength,
                     time_relation=time_rel,
                     time_delta_seconds=delta_sec,
-                    relation_reason=spec["relation_reason"],
+                    relation_reason=eff_reason,
                     evidence_strength=ev_strength,
                     risk_score=round(risk_score, 2),
                     hub_penalty=round(hub_pen * 100.0, 2),
                     priority_score=priority,
-                    is_strong_anchor=bool(spec.get("is_strong_anchor", False)),
+                    is_strong_anchor=eff_is_strong,
                     link_type=spec.get("link_type"),
                     warnings=cand_warns,
                 )
@@ -488,6 +605,56 @@ class CausalRetriever:
         specs: list[dict[str, Any]] = []
         warnings: list[str] = []
 
+        def _append_session_boundary_logins(spawn_ed: dict[str, Any], target_proc_ent: dict[str, Any] | None) -> None:
+            """通用 Linux/类 Unix 会话边界桥接：login/sshd/su/systemd --user 创建进程常无 session_id，
+            在同主机极窄时间窗 [-30s, +5s] 内回溯紧邻 LOGIN 事件（命令行含用户名时优先精确匹配）。"""
+            if (
+                target_proc_ent is None
+                or spawn_ed.get("session_id") is not None
+                or spawn_ed.get("host_id") is None
+                or spawn_ed.get("start_us") is None
+            ):
+                return
+            proc_base = (
+                (target_proc_ent.get("display_name") or target_proc_ent.get("canonical_key") or "")
+                .replace("\\", "/")
+                .rsplit("/", 1)[-1]
+                .lower()
+            )
+            if proc_base not in _SESSION_BOUNDARY_PROCS:
+                return
+            cmd_low = str((spawn_ed.get("attrs") or {}).get("command_line") or "").lower()
+            s_ts = int(spawn_ed["start_us"])
+            near_logins = self._repo.find_by_host_relation(
+                int(spawn_ed["host_id"]),
+                ["LOGIN"],
+                time_range=(s_ts - 30_000_000, s_ts + 5_000_000),
+                limit=8,
+            )["items"]
+            if not near_logins:
+                return
+            u_ids = list({int(lg["subject_id"]) for lg in near_logins})
+            u_map = self._repo.get_entities_batch(u_ids)
+            matched_logins = [
+                lg
+                for lg in near_logins
+                if cmd_low
+                and (u_map.get(int(lg["subject_id"]), {}).get("display_name") or "").lower() in cmd_low
+            ]
+            pick_logins = matched_logins if matched_logins else near_logins[:3]
+            for lg in pick_logins[:4]:
+                specs.append(
+                    {
+                        "edge_id": lg["edge_id"],
+                        "direction": "backward",
+                        "causal_role": "SESSION_AUTH",
+                        "fact_or_inferred": "INFERRED_LINK",
+                        "identity_strength": "STRONG" if matched_logins else "MEDIUM",
+                        "relation_reason": f"同主机紧邻时间窗内会话入口进程 ({proc_base}) 对应的登录事件",
+                        "is_strong_anchor": True,
+                    }
+                )
+
         # 1) 强锚点：该进程实例自身的创建 (SPAWN 作为 object) 与退出 (TERMINATE 作为 subject)，走完整生命周期不设窄时间窗
         spawn_in = self._repo.find_by_object(pid_ent, relations=["SPAWN"], limit=10)
         for ed in spawn_in["items"]:
@@ -518,6 +685,8 @@ class CausalRetriever:
                             "is_strong_anchor": True,
                         }
                     )
+            elif direction in ("backward", "both"):
+                _append_session_boundary_logins(ed, proc_ent)
 
         # 完整生命周期退出边（允许跨数小时）
         if direction in ("forward", "both"):
@@ -546,6 +715,7 @@ class CausalRetriever:
                     break
                 visited_ancestors.add(parent_id)
                 hop += 1
+                parent_ent = self._repo.get_entity(parent_id) if hop == 1 else None
                 parent_spawns = self._repo.find_by_object(parent_id, relations=["SPAWN"], limit=5)
                 for ed in parent_spawns["items"]:
                     specs.append(
@@ -559,6 +729,8 @@ class CausalRetriever:
                             "is_strong_anchor": hop == 1,
                         }
                     )
+                    if hop == 1:
+                        _append_session_boundary_logins(ed, parent_ent)
                 cur_proc = self._repo.get_process_instance(parent_id)
 
         # 3) 向下追溯子进程树（BFS，受 max_depth 与每层条数限制）
@@ -617,8 +789,9 @@ class CausalRetriever:
                 }
             )
         # 被其他进程访问（OPEN_PROCESS / REMOTE_THREAD_CREATE 指向本进程）
+        # 仅 REMOTE_THREAD_CREATE 作为强锚点，避免 svchost 等公共宿主被数十条常规 OPEN_PROCESS 淹没主链
         proc_in = self._repo.find_by_object(
-            pid_ent, relations=list(PROCESS_ACCESS_RELATIONS), time_range=act_range, limit=20
+            pid_ent, relations=list(PROCESS_ACCESS_RELATIONS), time_range=act_range, limit=8
         )
         for ed in proc_in["items"]:
             specs.append(
@@ -627,9 +800,9 @@ class CausalRetriever:
                     "direction": "backward" if direction == "backward" else "context",
                     "causal_role": "PROCESS_ACCESSED_BY",
                     "fact_or_inferred": "OBSERVED_FACT",
-                    "identity_strength": "STRONG",
+                    "identity_strength": "STRONG" if ed["relation"] == "REMOTE_THREAD_CREATE" else "MEDIUM",
                     "relation_reason": f"其他进程对该进程实例 (entity_id={pid_ent}) 执行 {ed['relation']}",
-                    "is_strong_anchor": True,
+                    "is_strong_anchor": ed["relation"] == "REMOTE_THREAD_CREATE",
                 }
             )
 
@@ -757,6 +930,7 @@ class CausalRetriever:
         warnings: list[str] = []
         ver_label = f"版本 #{active_version['version_index']}" if active_version else "当前版本窗口"
 
+        writer_spawn_seen: set[int] = set()
         for ed in raw_edges:
             rel = ed["relation"]
             if direction == "backward":
@@ -774,6 +948,22 @@ class CausalRetriever:
                             "bridge_entity_id": fid,
                         }
                     )
+                    # 同步带出文件写入进程自身的启动边（SPAWN），一跳直接看清植入命令行与父进程
+                    writer_pid = int(ed["subject_id"])
+                    if writer_pid not in writer_spawn_seen and len(writer_spawn_seen) < 4:
+                        writer_spawn_seen.add(writer_pid)
+                        for sp in self._repo.find_by_object(writer_pid, relations=["SPAWN"], limit=2)["items"]:
+                            specs.append(
+                                {
+                                    "edge_id": sp["edge_id"],
+                                    "direction": "backward",
+                                    "causal_role": "FILE_WRITER_SPAWN",
+                                    "fact_or_inferred": "OBSERVED_FACT",
+                                    "identity_strength": "STRONG",
+                                    "relation_reason": f"创建/写入该文件的进程实例 (entity_id={writer_pid}) 的启动记录 (SPAWN)",
+                                    "is_strong_anchor": True,
+                                }
+                            )
             elif direction == "forward":
                 # 正向查文件后果：加载/读取/后续写入/删除（信息流：文件 -> 消费进程）
                 if rel in FILE_READ_RELATIONS:
@@ -826,11 +1016,20 @@ class CausalRetriever:
                     }
                 )
 
-        # 若存在跨源 FILE_VERSION_CANDIDATE 关联边也纳入
+        # 若存在跨源 FILE_VERSION_CANDIDATE 关联边也纳入（反向查询时同步带出写入进程的 SPAWN）
         if anchor_edge is not None:
             links = self._repo.find_links(
                 anchor_edge["edge_id"], link_types=["FILE_VERSION_CANDIDATE"], limit=20
             )["items"]
+            cand_other_ids = [
+                lk["to_edge_id"] if lk["from_edge_id"] == anchor_edge["edge_id"] else lk["from_edge_id"]
+                for lk in links
+            ]
+            other_edges_map = (
+                self._repo.get_edges_batch(cand_other_ids, include_evidence=False)
+                if (direction in ("backward", "both") and cand_other_ids)
+                else {}
+            )
             for lk in links:
                 other_eid = (
                     lk["to_edge_id"]
@@ -850,6 +1049,23 @@ class CausalRetriever:
                         "bridge_entity_id": fid,
                     }
                 )
+                other_ed = other_edges_map.get(other_eid)
+                if other_ed is not None and other_ed.get("relation") in FILE_WRITE_RELATIONS:
+                    writer_pid = int(other_ed["subject_id"])
+                    if writer_pid not in writer_spawn_seen and len(writer_spawn_seen) < 4:
+                        writer_spawn_seen.add(writer_pid)
+                        for sp in self._repo.find_by_object(writer_pid, relations=["SPAWN"], limit=2)["items"]:
+                            specs.append(
+                                {
+                                    "edge_id": sp["edge_id"],
+                                    "direction": "backward",
+                                    "causal_role": "FILE_WRITER_SPAWN",
+                                    "fact_or_inferred": "OBSERVED_FACT",
+                                    "identity_strength": "STRONG",
+                                    "relation_reason": f"跨源版本关联写入进程 (entity_id={writer_pid}) 的启动记录 (SPAWN)",
+                                    "is_strong_anchor": True,
+                                }
+                            )
 
         candidates, mat_warns = self._materialize_candidates(
             specs,
@@ -1173,9 +1389,12 @@ class CausalRetriever:
 
         # 2) 归属该会话的边缘行为（按 session_id 索引）
         sess_edges = self._repo.find_by_session(sid, time_range=time_range, limit=MAX_LIMIT)["items"]
+        has_sess_exec = False
         for ed in sess_edges:
             if ed["relation"] in ("LOGIN", "LOGOUT"):
                 continue
+            if ed["relation"] in ("SPAWN", "EXEC_COMMAND_OBSERVED"):
+                has_sess_exec = True
             is_auth = ed["relation"] in AUTH_RELATIONS
             specs.append(
                 {
@@ -1188,6 +1407,92 @@ class CausalRetriever:
                     "is_strong_anchor": is_auth,
                 }
             )
+
+        # 3) 通用 Linux/无 LogonId 正向会话桥接：当 LOGIN 会话下无显式 session_id 绑定的 SPAWN 时，
+        #    在同主机极窄时间窗 [-5s, +30s] 内关联匹配的会话入口进程（login/sshd/su/bash）及其交互壳子进程。
+        if direction in ("forward", "both") and not has_sess_exec:
+            login_edges = self._repo.find_by_object(sid, relations=["LOGIN"], limit=5)["items"]
+            if anchor_edge is not None and anchor_edge.get("relation") == "LOGIN":
+                if not any(int(le["edge_id"]) == int(anchor_edge["edge_id"]) for le in login_edges):
+                    login_edges = [anchor_edge, *login_edges]
+            shell_bases = _SESSION_BOUNDARY_PROCS | {"bash", "sh", "zsh", "dash"}
+            shell_pids_to_expand: list[int] = []
+            for lg in login_edges[:2]:
+                hid = lg.get("host_id")
+                l_ts = lg.get("start_us")
+                if hid is None or l_ts is None:
+                    continue
+                user_ent = self._repo.get_entity(int(lg["subject_id"]))
+                uname_low = (
+                    (user_ent.get("display_name") or user_ent.get("canonical_key") or "").strip().lower()
+                    if user_ent
+                    else ""
+                )
+                near_spawns = self._repo.find_by_host_relation(
+                    int(hid),
+                    ["SPAWN"],
+                    time_range=(int(l_ts) - 5_000_000, int(l_ts) + 30_000_000),
+                    limit=25,
+                )["items"]
+                if not near_spawns:
+                    continue
+                child_ids = list({int(sp["object_id"]) for sp in near_spawns})
+                child_map = self._repo.get_entities_batch(child_ids)
+                entry_spawns: list[dict[str, Any]] = []
+                for sp in near_spawns:
+                    cent = child_map.get(int(sp["object_id"]))
+                    cbase = (
+                        ((cent.get("display_name") or cent.get("canonical_key") or "") if cent else "")
+                        .replace("\\", "/")
+                        .rsplit("/", 1)[-1]
+                        .lower()
+                    )
+                    if cbase not in shell_bases:
+                        continue
+                    cmd_low = str((sp.get("attrs") or {}).get("command_line") or "").lower()
+                    if uname_low and uname_low in cmd_low:
+                        entry_spawns.append(sp)
+                for esp in entry_spawns[:2]:
+                    specs.append(
+                        {
+                            "edge_id": esp["edge_id"],
+                            "direction": "forward",
+                            "causal_role": "SESSION_ENTRY_SPAWN",
+                            "fact_or_inferred": "INFERRED_LINK",
+                            "identity_strength": "STRONG",
+                            "relation_reason": "同主机紧邻时间窗内由该登录会话拉起的会话入口进程",
+                            "is_strong_anchor": True,
+                        }
+                    )
+                    entry_pid = int(esp["object_id"])
+                    # 若入口为 login/sshd/su，再向下一步定位其交互式 Shell 子进程
+                    sub_spawns = self._repo.find_by_subject(entry_pid, relations=["SPAWN"], limit=8)["items"]
+                    for ssp in sub_spawns:
+                        specs.append(
+                            {
+                                "edge_id": ssp["edge_id"],
+                                "direction": "forward",
+                                "causal_role": "SESSION_SHELL_SPAWN",
+                                "fact_or_inferred": "OBSERVED_FACT",
+                                "identity_strength": "STRONG",
+                                "relation_reason": "该登录会话入口进程派生的交互式 Shell 进程",
+                                "is_strong_anchor": True,
+                            }
+                        )
+                        shell_pids_to_expand.append(int(ssp["object_id"]))
+            for sh_pid in shell_pids_to_expand[:2]:
+                for c_ed in self._repo.find_by_subject(sh_pid, relations=["SPAWN"], limit=20)["items"]:
+                    specs.append(
+                        {
+                            "edge_id": c_ed["edge_id"],
+                            "direction": "forward",
+                            "causal_role": "SESSION_SHELL_CHILD",
+                            "fact_or_inferred": "OBSERVED_FACT",
+                            "identity_strength": "STRONG",
+                            "relation_reason": f"该登录会话交互式 Shell (entity_id={sh_pid}) 派生的子进程",
+                            "is_strong_anchor": True,
+                        }
+                    )
 
         candidates, mat_warns = self._materialize_candidates(
             specs,
@@ -1801,6 +2106,22 @@ class CausalRetriever:
         if template == TEMPLATE_SESSION_ACTIVITY:
             sess_id = self._pick_session_entity_id(anchor)
             if sess_id is None:
+                # 通用 Linux/无 LogonId 回退：若锚点绑定有效 PROCESS 实体，透明回退为 PROCESS_HISTORY 查同 Shell/父子进程活动
+                fallback_pid = self._pick_process_entity_id(anchor, direction)
+                if fallback_pid is not None:
+                    resp = self.get_process_tree(
+                        fallback_pid,
+                        depth=2,
+                        anchor_edge=anchor,
+                        direction=direction,
+                        time_range=time_range,
+                        cursor=cursor,
+                        limit=limit,
+                        question_relations=question_relations,
+                        question_keywords=question_keywords,
+                    )
+                    resp.warnings.append("锚点边未绑定显式 SESSION 实体，已自动回退为同进程树检索 (PROCESS_HISTORY)")
+                    return resp
                 return RetrievalResponse(
                     query_id=_make_query_id(template, {"anchor_edge_id": anchor["edge_id"], "direction": direction}),
                     template=template,

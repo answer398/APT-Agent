@@ -24,7 +24,7 @@ rules:
                     value: true
             - field: attrs.effective_command_line
               op: iregex
-              value: '(?:frombase64string|invoke-expression|\biex\b|downloadstring|downloadfile|downloaddata|net\.webclient|invoke-webrequest|\biwr\b.*(?:\||-outfile|-o\s)|reflection\.assembly|amsiutils|amsiinitfailed)'
+              value: '(?:frombase64string|invoke-expression|\biex\b|downloadstring|downloadfile|downloaddata|net\.webclient|(?:invoke-webrequest|\biwr\b).*(?:\||-outfile|-o\s)|reflection\.assembly|amsiutils|amsiinitfailed)'
             - field: attrs.effective_command_line
               op: iregex
               value: '(?:base64\s+(?:-d|--decode)|curl\s+[^|]+\|\s*(?:ba|da|z)?sh|wget\s+[^|]+\|\s*(?:ba|da|z)?sh|/dev/tcp/|python3?\s+-c\s+.*(?:socket|pty|subprocess|urllib|exec\()|perl\s+-e\s+.*socket|ruby\s+-rsocket|php\s+-r\s+.*fsockopen|socat\s+.*exec:)'
@@ -236,6 +236,30 @@ rules:
               - '\microsoft\edge\'
               - '\microsoft\onedrive\'
               - '\microsoft\teams\'
+
+  - id: file_dll_or_exec_in_system_dir_by_shell
+    version: 2
+    family: FILE_CONFIG
+    relation: [CREATE_FILE, WRITE_FILE]
+    required_fields: [subject.basename, object.display_name]
+    context_fields: [subject.display_name]
+    severity: 78
+    rationale: 脚本或命令解释器直接向系统目录或服务目录写入动态库、可执行载荷或资源文件，疑似 DLL 劫持/植入或持久化
+    condition:
+      all:
+        - field: subject.basename
+          op: iin
+          value: [cmd.exe, powershell.exe, pwsh.exe, wscript.exe, cscript.exe, mshta.exe, sh, bash, dash, zsh, python, python3, python.exe]
+        - field: object.display_name
+          op: iendswith_any
+          value: [.dll, .exe, .sys, .so, .elf, .jar, .pri, .ocx, .cpl]
+        - field: object.display_name
+          op: icontains_any
+          value: ['\windows\', '\program files\', '\program files (x86)\', '/usr/local/bin/', '/usr/local/sbin/', '/usr/lib/', '/usr/lib64/']
+        - not:
+            field: object.display_name
+            op: icontains_any
+            value: ['\windows\temp\', '\windows\softwaredistribution\']
 
   - id: file_unsigned_or_temp_module_load
     version: 2

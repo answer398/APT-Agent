@@ -66,15 +66,16 @@ class DetectionConfig(BaseModel):
     group_representative_limit: int = Field(default=3, ge=1)
     signature_representative_limit: int = Field(default=2, ge=1)
     domain_rarity_quota_fraction: float = Field(default=0.5, ge=0.0, le=1.0)
-    rule_frequency_pivot: int = Field(default=20, ge=1)
+    rule_frequency_pivot: int = Field(default=6, ge=1)
     weights: DetectionWeights = Field(default_factory=DetectionWeights)
 
 
 class SeedConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    batch_size: int = Field(default=12, ge=1, le=50)
+    batch_size: int = Field(default=8, ge=1, le=50)
     max_context_rounds: int = Field(default=2, ge=0, le=10)
-    max_active_graphs: int = Field(default=16, ge=1, le=100)
+    max_active_graphs: int = Field(default=6, ge=1, le=100)
+    max_concurrency: int = Field(default=4, ge=1, le=8)
 
 
 class TraceConfig(BaseModel):
@@ -82,11 +83,12 @@ class TraceConfig(BaseModel):
     initial_depth: int = Field(default=3, ge=1, le=12)
     max_depth: int = Field(default=6, ge=1, le=12)
     neighbor_limit: int = Field(default=25, ge=1, le=50)
-    prompt_candidate_limit: int = Field(default=12, ge=1, le=50)
+    prompt_candidate_limit: int = Field(default=16, ge=1, le=50)
     weak_window_seconds: int = Field(default=300, ge=1)
     max_tasks: int = Field(default=200, ge=1)
     stagnation_rounds: int = Field(default=2, ge=1)
     core_graph_depth_quota: int = Field(default=4, ge=1, le=20)
+    max_concurrency: int = Field(default=4, ge=1, le=8)
 
     @model_validator(mode="after")
     def _check_depth(self) -> TraceConfig:
@@ -97,12 +99,13 @@ class TraceConfig(BaseModel):
 
 class AuditConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    max_feedback_rounds: int = Field(default=2, ge=0, le=10)
+    max_feedback_rounds: int = Field(default=1, ge=0, le=10)
     raw_max_bytes: int = Field(default=4 * 1024 * 1024, ge=1024, le=16 * 1024 * 1024)
     max_evidence_per_edge: int = Field(default=1000, ge=1, le=100000)
     max_coverage_candidates: int = Field(default=5000, ge=1, le=100000)
-    graphs_per_batch: int = Field(default=12, ge=1, le=50)
+    graphs_per_batch: int = Field(default=8, ge=1, le=50)
     max_batches_per_round: int = Field(default=6, ge=1, le=20)
+    max_concurrency: int = Field(default=4, ge=1, le=6)
 
 
 class ExportConfig(BaseModel):
@@ -112,6 +115,7 @@ class ExportConfig(BaseModel):
     max_physical_ids_per_edge: int = Field(default=5, ge=1, le=100)
     include_corroborating_evidence: bool = True
     corroborating_max_per_edge: int = Field(default=2, ge=0, le=20)
+    enable_llm_ta_tagger: bool = False
 
 
 class BudgetConfig(BaseModel):
@@ -127,6 +131,14 @@ class BudgetConfig(BaseModel):
     second_pass_fraction: float = Field(default=0.15, ge=0.0, le=0.5)
     max_model_calls_per_scenario: int = Field(default=40, ge=0)
     graph_recursion_limit: int = Field(default=1500, ge=10)
+    # C2 子阶段时间护栏（设计文档 11.2 节 25%/50%/25%，强制预留 Audit 窗口与调用配额）
+    seed_time_fraction: float = Field(default=0.25, gt=0.0, lt=1.0)
+    trace_time_fraction: float = Field(default=0.50, gt=0.0, lt=1.0)
+    audit_time_fraction: float = Field(default=0.25, gt=0.0, lt=1.0)
+    min_audit_reserve_seconds: float = Field(default=90.0, ge=0.0, le=1800.0)
+    max_audit_reserve_fraction: float = Field(default=0.40, gt=0.0, lt=0.8)
+    min_call_headroom_seconds: float = Field(default=18.0, ge=0.0, le=60.0)
+    audit_reserved_calls: int = Field(default=4, ge=0, le=20)
 
     @model_validator(mode="after")
     def _check_soft_limits(self) -> BudgetConfig:
@@ -134,6 +146,13 @@ class BudgetConfig(BaseModel):
             raise ValueError("global_soft_cost_cny 不得超过 global_hard_cost_cny")
         if self.global_soft_wall_seconds > self.global_hard_wall_seconds:
             raise ValueError("global_soft_wall_seconds 不得超过 global_hard_wall_seconds")
+        total_frac = self.seed_time_fraction + self.trace_time_fraction + self.audit_time_fraction
+        if total_frac > 1.0 + 1e-6:
+            raise ValueError(
+                f"seed/trace/audit 时间份额之和不得超过 1.0，当前={total_frac:.4f}"
+            )
+        if self.max_audit_reserve_fraction < self.audit_time_fraction - 1e-6:
+            raise ValueError("max_audit_reserve_fraction 不得小于 audit_time_fraction")
         return self
 
 
@@ -146,6 +165,8 @@ class ModelConfig(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     timeout_seconds: float = Field(default=30.0, gt=0.0)
     retries: int = Field(default=1, ge=0, le=5)
+    backoff_base_seconds: float = Field(default=1.0, ge=0.0, le=30.0)
+    backoff_max_seconds: float = Field(default=12.0, ge=0.0, le=60.0)
 
 
 class AppConfig(BaseModel):
