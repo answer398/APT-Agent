@@ -296,6 +296,9 @@ def test_v6_stage1_stitching_panorama_and_toolbox(tmp_path: Path) -> None:
 
         r_sess = tb.execute("get_session_activity", {"user": "alice", "host": "app-lnx-02"})
         assert r_sess.ok and len(r_sess.edge_ids) >= 2  # LOGIN + bash_history
+        # 非数字 session_id 名称容错兜底测试（如模型传入 session_id="loader" 或 "bash"）
+        r_sess_fb = tb.execute("get_session_activity", {"host": "wks-01", "session_id": "loader"})
+        assert r_sess_fb.ok and len(r_sess_fb.edge_ids) >= 1
 
         flow_row = repo._conn.execute("SELECT edge_id FROM edges WHERE relation = 'HTTP_REQUEST' LIMIT 1;").fetchone()
         assert flow_row is not None
@@ -372,6 +375,7 @@ def test_v6_investigative_workflow_attack_and_benign_empty(tmp_path: Path) -> No
                 {"step_id": "S1", "tactic": "TA0002", "edge_ids": [spawn_eid], "key_evidence_ids": ["pr-fake-hallucinated"], "confidence": "HIGH", "description": "恶意载荷执行"},
                 {"step_id": "S2", "tactic": "TA0008", "edge_ids": [login_eid], "confidence": "HIGH", "description": "SSH 横向登录"},
                 {"step_id": "S3", "tactic": "TA0010", "edge_ids": bash_eids, "confidence": "HIGH", "description": "外传数据"},
+                {"step_id": "S4", "tactic": "TA0011", "edge_ids": [spawn_eid], "confidence": "HIGH", "description": "无网络边的幻觉C2应被确定性拦截"},
             ],
             "removed_reasons": [],
         }

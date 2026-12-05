@@ -94,11 +94,20 @@ class InvestigationToolbox:
 
         self._ip_to_hosts: dict[str, set[int]] = defaultdict(set)
         self._host_to_ips: dict[int, set[str]] = defaultdict(set)
-        for r in self._conn.execute("SELECT DISTINCT ip, host_id FROM ip_leases WHERE host_id IS NOT NULL;"):
+        ip_host_counts: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        for r in self._conn.execute(
+            "SELECT ip, host_id, COUNT(*) AS cnt FROM ip_leases WHERE host_id IS NOT NULL GROUP BY ip, host_id;"
+        ):
             ip_s = str(r["ip"]).strip()
             hid = int(r["host_id"])
+            ip_host_counts[ip_s][hid] += int(r["cnt"])
             self._ip_to_hosts[ip_s].add(hid)
-            self._host_to_ips[hid].add(ip_s)
+        for ip_s, hmap in ip_host_counts.items():
+            # 仅将唯一归属或单主机占比 >= 80% 的 IP 静态归属给对应主机，避免 DHCP 共享池跨机污染
+            tot = sum(hmap.values())
+            top_hid, top_c = max(hmap.items(), key=lambda kv: (kv[1], -kv[0]))
+            if len(hmap) == 1 or (tot > 0 and top_c / tot >= 0.8):
+                self._host_to_ips[top_hid].add(ip_s)
 
         self.seen_edge_ids: set[int] = set()
         self.seen_physical_ids: set[str] = set()
@@ -525,23 +534,40 @@ class InvestigationToolbox:
         rows = self._conn.execute(
             f"SELECT e.edge_id, e.relation, e.start_us, "
             f"       COALESCE(f.rank_score, 0) AS rscore, "
-            f"       COALESCE(f.rarity_score, 0) AS rar "
+            f"       COALESCE(f.rarity_score, 0) AS rar, "
+            f"       COALESCE(f.rule_score, 0) AS rsc, "
+            f"       COALESCE(json_extract(f.feature_json, '$.global_sig_count'), 1) AS gc "
             f"FROM edges e LEFT JOIN edge_features f ON f.edge_id = e.edge_id AND f.feature_version = ? "
             f"WHERE {' AND '.join(clauses)} "
             f"ORDER BY e.start_us, e.edge_id LIMIT ?;",
-            [self._fv, *params, 500],
+            [self._fv, *params, 600],
         ).fetchall()
 
         filtered = [
-            r for r in rows if not (exclude_ambient and not rels and (is_ambient_relation(str(r["relation"])) or str(r["relation"]) == "READ_FILE" and float(r["rscore"]) < 25.0))
+            r
+            for r in rows
+            if not (
+                exclude_ambient
+                and not rels
+                and (
+                    is_ambient_relation(str(r["relation"]))
+                    or (str(r["relation"]) == "READ_FILE" and float(r["rscore"]) < 25.0)
+                )
+            )
         ]
         truncated = len(filtered) > lim
         if truncated:
-            # 当窗口内事件过多时，优先保留风险/稀有度最高的 top lim 条再按时间序排列，避免被常规背景事件刷满窗口
-            top_by_risk = sorted(
-                filtered,
-                key=lambda r: (-float(r["rscore"]), -float(r["rar"]), int(r["edge_id"])),
-            )[:lim]
+            # 当窗口内事件过多时，优先保留真实因果边（进程/命令/文件/持久化/认证/异常网络）而将高频零规则 SYSTEM_EVENT 排后，
+            # 避免 snapd/systemd/cron 等例行系统日志刷满时间线、挤掉同窗口罕见命令执行。
+            def _tl_priority(r: sqlite3.Row) -> tuple[int, float, float, int]:
+                rel = str(r["relation"])
+                rsc = float(r["rsc"] or 0.0)
+                gc_v = int(r["gc"] or 1)
+                low_val_sys = rel == "SYSTEM_EVENT" and rsc == 0.0 and gc_v >= 10
+                tier = 2 if low_val_sys else (0 if (rsc > 0.0 or rel in ("SPAWN", "EXEC_COMMAND_OBSERVED", "CREATE_FILE", "WRITE_FILE", "LOAD_MODULE", "MODIFY_REGISTRY", "CREATE_SERVICE", "MODIFY_SERVICE", "SCHEDULED_TASK", "WMI_EVENT", "LOG_CLEARED", "DEFENSE_IMPAIRMENT", "REMOTE_THREAD_CREATE", "ALERT_EVENT", "TLS_HANDSHAKE", "CERT_OBSERVED", "HTTP_REQUEST_OBSERVED", "SMTP_MESSAGE", "SHARE_ACCESS", "PIPE_EVENT", "EXPLICIT_CREDENTIAL_USE", "ACCOUNT_CHANGE")) else 1)
+                return (tier, -float(r["rscore"]), -float(r["rar"]), int(r["edge_id"]))
+
+            top_by_risk = sorted(filtered, key=_tl_priority)[:lim]
             top_by_risk.sort(key=lambda r: (r["start_us"] if r["start_us"] is not None else -1, int(r["edge_id"])))
             picked_ids = [int(r["edge_id"]) for r in top_by_risk]
         else:
@@ -584,6 +610,15 @@ class InvestigationToolbox:
         direction = str(p.get("direction", "both")).lower()
         t_start, t_end = self._resolve_time_window(p, default_before_sec=180, default_after_sec=360)
         host_ips: set[str] = set(self._host_to_ips.get(hid, set())) if hid is not None else set()
+        # 若该主机因 DHCP 共享池没有静态唯一 IP，则在给定时间窗内按租约有效期精准反查其当时的 IP（绝不拉入全网共享池）
+        if hid is not None and not host_ips and t_start is not None and t_end is not None:
+            for r in self._conn.execute(
+                "SELECT DISTINCT ip FROM ip_leases WHERE host_id = ? "
+                "AND (valid_from_us IS NULL OR valid_from_us <= ?) "
+                "AND (valid_to_us IS NULL OR valid_to_us >= ?) LIMIT 3;",
+                (hid, t_end, t_start),
+            ):
+                host_ips.add(str(r["ip"]).strip())
         if direct_ip:
             host_ips.add(direct_ip)
 
@@ -1048,6 +1083,46 @@ class InvestigationToolbox:
                     if len(eids) >= lim:
                         truncated = True
                         break
+
+        if not eids and hid is not None:
+            # 容错兜底：若模型将 session_id 传为非数字 Shell 名称（如 "bash"/"powershell"）或仅传 host，
+            # 自动检索该主机时间窗内交互式 Shell 会话及其高稀有子进程，避免返回空结果。
+            raw_sid_str = str(p.get("session_id") or "").strip().lower()
+            t_start, t_end = self._resolve_time_window(p, default_before_sec=1800, default_after_sec=1800)
+            fb_clauses = ["e.host_id = ?"]
+            fb_params: list[Any] = [hid]
+            if t_start is not None:
+                fb_clauses.append("e.start_us >= ?")
+                fb_params.append(t_start)
+            if t_end is not None:
+                fb_clauses.append("e.start_us <= ?")
+                fb_params.append(t_end)
+            if raw_sid_str and not raw_sid_str.isdigit():
+                shell_ents = self._conn.execute(
+                    "SELECT entity_id FROM entities WHERE type = 'PROCESS' AND host_id = ? AND LOWER(COALESCE(display_name, canonical_key)) LIKE ? LIMIT 80;",
+                    (hid, f"%{raw_sid_str}%"),
+                ).fetchall()
+                sh_ids = [int(r["entity_id"]) for r in shell_ents]
+                if sh_ids:
+                    ph = ",".join("?" for _ in sh_ids)
+                    fb_clauses.append(f"(e.subject_id IN ({ph}) OR e.object_id IN ({ph}))")
+                    fb_params.extend(sh_ids)
+                    fb_params.extend(sh_ids)
+            fb_clauses.append("e.relation IN ('LOGIN','SPAWN','EXEC_COMMAND_OBSERVED')")
+            fb_rows = self._conn.execute(
+                f"SELECT e.edge_id, e.relation, COALESCE(f.rarity_score, 0) AS rar, COALESCE(f.rule_score, 0) AS rsc "
+                f"FROM edges e LEFT JOIN edge_features f ON f.edge_id = e.edge_id AND f.feature_version = ? "
+                f"WHERE {' AND '.join(fb_clauses)} "
+                f"ORDER BY (CASE WHEN COALESCE(f.rule_score, 0) > 0 THEN 0 WHEN COALESCE(f.rarity_score, 0) >= 70 THEN 1 ELSE 2 END), "
+                f"         COALESCE(f.rarity_score, 0) DESC, e.start_us LIMIT ?;",
+                [self._fv, *fb_params, lim],
+            ).fetchall()
+            for r in fb_rows:
+                ie = int(r["edge_id"])
+                if ie not in seen:
+                    seen.add(ie)
+                    eids.append(ie)
+                    tags[ie] = f"HOST_SHELL:{r['relation']}"
 
         if not eids:
             return ToolCallResult(

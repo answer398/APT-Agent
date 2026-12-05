@@ -260,12 +260,19 @@ def build_scenario_panorama(
 
         ips_by_host: dict[int, list[str]] = defaultdict(list)
         host_by_ip: dict[str, int] = {}
-        for r in conn.execute("SELECT DISTINCT ip, host_id FROM ip_leases WHERE host_id IS NOT NULL ORDER BY ip;"):
-            hid = int(r["host_id"])
-            ip_s = str(r["ip"])
-            if len(ips_by_host[hid]) < 3:
-                ips_by_host[hid].append(ip_s)
-            host_by_ip.setdefault(ip_s, hid)
+        ip_host_counts: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        for r in conn.execute(
+            "SELECT ip, host_id, COUNT(*) AS cnt FROM ip_leases WHERE host_id IS NOT NULL GROUP BY ip, host_id;"
+        ):
+            ip_host_counts[str(r["ip"]).strip()][int(r["host_id"])] += int(r["cnt"])
+        for ip_s, hmap in sorted(ip_host_counts.items()):
+            # 仅绑定唯一归属 IP（或单主机占比 >= 80% 的主导 IP），彻底避免 DHCP 共享池把全网 IP 挂到每台主机上
+            total_c = sum(hmap.values())
+            top_hid, top_c = max(hmap.items(), key=lambda kv: (kv[1], -kv[0]))
+            if len(hmap) == 1 or (total_c > 0 and top_c / total_c >= 0.8):
+                host_by_ip[ip_s] = top_hid
+                if len(ips_by_host[top_hid]) < 3:
+                    ips_by_host[top_hid].append(ip_s)
 
         edge_cnt_by_host: dict[int | None, int] = {}
         for r in conn.execute("SELECT host_id, COUNT(*) AS cnt FROM edges GROUP BY host_id;"):
@@ -305,8 +312,24 @@ def build_scenario_panorama(
         ):
             targeted_high_rule_hosts_set.add(int(r["host_id"]))
 
-        # 3. 拆分为「规则驱动」+「零规则高稀有高聚集隐蔽簇（按 cluster_score 降序）」双通道查询，
-        #    彻底消除高频 Sigma 规则把单主机隐蔽自定义载荷挤出 Top-12000 的盲区！
+        # 3. 拆分为「关键持久化/邮件/告警/TLS 专用通道」+「规则驱动」+「零规则高稀有高聚集隐蔽簇」三通道查询，
+        #    既防高频 Sigma 淹没零规则隐蔽载荷，又防大场景下 LIMIT 12000 饿死 WMI_EVENT/SCHEDULED_TASK/SMTP_MESSAGE！
+        feat_rows_critical = conn.execute(
+            "SELECT f.edge_id, f.rule_score, f.rarity_score, f.context_score, f.rank_score, "
+            "       json_extract(f.feature_json, '$.signature') AS sig, "
+            "       json_extract(f.feature_json, '$.cluster_score') AS clus, "
+            "       json_extract(f.feature_json, '$.sig_host_spread') AS hs, "
+            "       json_extract(f.feature_json, '$.global_sig_count') AS gc, "
+            "       e.relation, e.host_id, e.start_us, e.outcome "
+            "FROM edge_features f JOIN edges e ON e.edge_id = f.edge_id "
+            "WHERE f.feature_version = ? "
+            "  AND e.relation IN ('CREATE_SERVICE','MODIFY_SERVICE','SCHEDULED_TASK','WMI_EVENT',"
+            "                     'LOG_CLEARED','DEFENSE_IMPAIRMENT','ALERT_EVENT','ACCOUNT_CHANGE',"
+            "                     'SMTP_MESSAGE','PE_OBSERVED') "
+            "ORDER BY f.rule_score DESC, f.rank_score DESC, f.edge_id LIMIT 1500;",
+            (feature_version,),
+        ).fetchall()
+
         feat_rows_rule = conn.execute(
             "SELECT f.edge_id, f.rule_score, f.rarity_score, f.context_score, f.rank_score, "
             "       json_extract(f.feature_json, '$.signature') AS sig, "
@@ -317,10 +340,8 @@ def build_scenario_panorama(
             "FROM edge_features f JOIN edges e ON e.edge_id = f.edge_id "
             "WHERE f.feature_version = ? "
             "  AND (f.rule_score >= 30.0 "
-            "       OR e.relation IN ('CREATE_SERVICE','MODIFY_SERVICE','SCHEDULED_TASK','WMI_EVENT',"
-            "                         'LOG_CLEARED','DEFENSE_IMPAIRMENT','REMOTE_THREAD_CREATE',"
-            "                         'ALERT_EVENT','ACCOUNT_CHANGE','SHARE_ACCESS','PIPE_EVENT',"
-            "                         'SMTP_MESSAGE','PE_OBSERVED','TLS_HANDSHAKE','CERT_OBSERVED',"
+            "       OR e.relation IN ('REMOTE_THREAD_CREATE','SHARE_ACCESS','PIPE_EVENT',"
+            "                         'TLS_HANDSHAKE','CERT_OBSERVED',"
             "                         'HTTP_REQUEST_OBSERVED','EXEC_COMMAND_OBSERVED','EXPLICIT_CREDENTIAL_USE')) "
             "ORDER BY f.rank_score DESC, f.edge_id LIMIT 12000;",
             (feature_version,),
@@ -345,7 +366,7 @@ def build_scenario_panorama(
 
         feat_rows: list[sqlite3.Row] = []
         seen_feat_eids: set[int] = set()
-        for r in (*feat_rows_rule, *feat_rows_gems):
+        for r in (*feat_rows_critical, *feat_rows_rule, *feat_rows_gems):
             eid_i = int(r["edge_id"])
             if eid_i not in seen_feat_eids:
                 seen_feat_eids.add(eid_i)
@@ -538,10 +559,10 @@ def build_scenario_panorama(
             if len(exfil_cands) >= 6:
                 break
 
-        # 6. 为每台主机精选均衡配额，保证所有主机（含零规则隐蔽主机）均完整曝光且不被截断
+        # 6. 为每台主机精选均衡配额，保证所有主机（含零规则隐蔽主机与多重持久化主机）均完整曝光且不被截断
         n_hosts = max(1, len(host_names))
         per_host_exec_cap = 4 if n_hosts <= 6 else (3 if n_hosts <= 10 else 2)
-        per_host_fp_cap = 3 if n_hosts <= 8 else 2
+        per_host_fp_cap = 4 if n_hosts <= 12 else 3
         per_host_auth_cap = 2
         per_host_gem_cap = 3 if n_hosts <= 10 else 2
 
@@ -549,21 +570,64 @@ def build_scenario_panorama(
         for sample_eid, _ in cross_host_summary:
             selected_eids.add(sample_eid)
 
-        def _pick_rows(rows: list[sqlite3.Row], cap: int) -> list[int]:
-            # 优先低蔓延度 (host_spread <= 2) + 高分/高规则
-            ordered = sorted(
-                rows,
-                key=lambda r: (
-                    0 if (int(r["hs"]) if r["hs"] is not None else 1) <= 2 else 1,
-                    -max(float(r["rank_score"]), float(r["rule_score"]), float(r["clus"] or 0.0)),
-                    int(r["edge_id"]),
-                ),
-            )
+        def _pick_rows(rows: list[sqlite3.Row], cap: int, *, prefer_singleton_rarity: bool = False) -> list[int]:
+            # 严格区分单主机独有 (hs == 1) > 双主机 (hs == 2) > 多主机 (hs >= 3)；
+            # 在规则/持久化通道中，高危规则 (rule >= 60) 与关键持久化/防御削弱/告警/邮件关系严格优于零规则 clus 噪声
+            # （避免零规则 clus=92 挤掉 rule=82 的 WMI_EVENT/SCHEDULED_TASK！零规则隐蔽载荷由专属 gems 通道保底）。
+            def _key(r: sqlite3.Row) -> tuple[int, int, int, float, int]:
+                hs_v = int(r["hs"]) if r["hs"] is not None else 1
+                gc_v = int(r["gc"]) if r["gc"] is not None else 1
+                rel_v = str(r["relation"])
+                rsc_v = float(r["rule_score"])
+                hs_tier = 0 if hs_v <= 1 else (1 if hs_v == 2 else 2)
+                if prefer_singleton_rarity:
+                    low_gc_tier = 0 if gc_v <= 3 else 1
+                    score_v = float(r["rarity_score"]) + 0.25 * float(r["clus"] or 0.0)
+                    return (hs_tier, low_gc_tier, 0, -score_v, int(r["edge_id"]))
+                is_crit = rel_v in (
+                    "CREATE_SERVICE",
+                    "MODIFY_SERVICE",
+                    "SCHEDULED_TASK",
+                    "WMI_EVENT",
+                    "LOG_CLEARED",
+                    "DEFENSE_IMPAIRMENT",
+                    "ALERT_EVENT",
+                    "ACCOUNT_CHANGE",
+                    "SMTP_MESSAGE",
+                    "PE_OBSERVED",
+                )
+                sig_tier = 0 if (is_crit or rsc_v >= 60.0) else (1 if rsc_v >= 30.0 else 2)
+                score_v = max(float(r["rank_score"]), rsc_v, float(r["rarity_score"]) * 0.5)
+                return (hs_tier, sig_tier, 0 if gc_v <= 4 else 1, -score_v, int(r["edge_id"]))
+
+            ordered = sorted(rows, key=_key)
             eids = [int(r["edge_id"]) for r in ordered[:cap]]
             selected_eids.update(eids)
             return eids
 
-        net_web_eids = _pick_rows(net_web_alert_rows, 18)
+        # Section 3 按协议分桶配额，防止 18 条高频 HTTP/TLS 边把 SMTP 钓鱼邮件或 IDS 告警挤出全景
+        net_alert_pe = [r for r in net_web_alert_rows if str(r["relation"]) in ("ALERT_EVENT", "PE_OBSERVED")]
+        net_mail = [r for r in net_web_alert_rows if str(r["relation"]) == "SMTP_MESSAGE"]
+        net_tls = [r for r in net_web_alert_rows if str(r["relation"]) in ("TLS_HANDSHAKE", "CERT_OBSERVED")]
+        net_other = [
+            r
+            for r in net_web_alert_rows
+            if str(r["relation"]) not in ("ALERT_EVENT", "PE_OBSERVED", "SMTP_MESSAGE", "TLS_HANDSHAKE", "CERT_OBSERVED")
+        ]
+        net_web_eids: list[int] = []
+        seen_nw: set[int] = set()
+        for bucket, bcap in ((net_alert_pe, 4), (net_mail, 4), (net_tls, 6), (net_other, 6)):
+            for eid in _pick_rows(bucket, bcap):
+                if eid not in seen_nw:
+                    seen_nw.add(eid)
+                    net_web_eids.append(eid)
+        if len(net_web_eids) < 18:
+            for eid in _pick_rows(net_web_alert_rows, 18):
+                if eid not in seen_nw:
+                    seen_nw.add(eid)
+                    net_web_eids.append(eid)
+                    if len(net_web_eids) >= 18:
+                        break
         host_sections_eids: dict[int, list[int]] = {}
         distinct_high_signal_hosts = 0
 
@@ -579,13 +643,13 @@ def build_scenario_panorama(
         for hid in ordered_hosts:
             picked: list[int] = []
             seen_local: set[int] = set()
-            for bucket, cap in (
-                (per_host_exec[hid], per_host_exec_cap),
-                (per_host_file_persist[hid], per_host_fp_cap),
-                (per_host_auth[hid], per_host_auth_cap),
-                (per_host_zero_gems[hid], per_host_gem_cap),
+            for bucket, cap, pref_rar in (
+                (per_host_exec[hid], per_host_exec_cap, False),
+                (per_host_file_persist[hid], per_host_fp_cap, False),
+                (per_host_auth[hid], per_host_auth_cap, False),
+                (per_host_zero_gems[hid], per_host_gem_cap, True),
             ):
-                for eid in _pick_rows(bucket, cap):
+                for eid in _pick_rows(bucket, cap, prefer_singleton_rarity=pref_rar):
                     if eid not in seen_local:
                         seen_local.add(eid)
                         picked.append(eid)

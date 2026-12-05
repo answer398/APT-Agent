@@ -18,11 +18,54 @@ from submission_agent.provenance.investigation.investigator import (
 )
 from submission_agent.provenance.investigation.panorama import PanoramaBriefing
 from submission_agent.provenance.investigation.toolbox import InvestigationToolbox
+from submission_agent.provenance.normalization.fields import decode_command_line
 from submission_agent.provenance.storage.repository import ProvenanceRepository
 
 _PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "verifying_audit.md"
 _VALID_TACTICS = frozenset(
     {f"TA00{i:02d}" for i in range(1, 12)} | {"TA0040", "TA0112", "UNKNOWN"}
+)
+_NETWORK_EVIDENCE_RELATIONS = frozenset(
+    {
+        "CONNECT_ATTEMPT",
+        "CONNECT",
+        "NETWORK_CONNECT",
+        "TLS_HANDSHAKE",
+        "CERT_OBSERVED",
+        "HTTP_REQUEST",
+        "HTTP_REQUEST_OBSERVED",
+        "DNS_QUERY",
+        "TRANSFER_FILE",
+        "SMTP_MESSAGE",
+        "ALERT_EVENT",
+    }
+)
+_NETWORK_CMD_MARKERS = (
+    "curl",
+    "wget",
+    "scp ",
+    "sftp",
+    "ftp ",
+    "rclone",
+    "nc ",
+    "ncat",
+    "netcat",
+    "rsync",
+    "tftp",
+    "http://",
+    "https://",
+    "ftp://",
+    "s3://",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "webclient",
+    "bitsadmin",
+    "urlcache",
+    "upload",
+    "sendmail",
+    "tcpclient",
+    "socket",
+    "ssh ",
 )
 _SHARED_OS_HUB_BASENAMES = frozenset(
     {
@@ -38,6 +81,32 @@ _SHARED_OS_HUB_BASENAMES = frozenset(
         "init",
         "dbus-daemon",
         "sshd",
+    }
+)
+_INTERACTIVE_SHELL_BASENAMES = frozenset(
+    {"bash", "sh", "zsh", "dash", "ash", "ksh", "csh", "cmd.exe", "powershell.exe", "pwsh.exe", "pwsh"}
+)
+_FLOW_SIBLING_TRIGGER_RELS = frozenset(
+    {
+        "TLS_HANDSHAKE",
+        "CERT_OBSERVED",
+        "HTTP_REQUEST",
+        "HTTP_REQUEST_OBSERVED",
+        "SMTP_MESSAGE",
+        "PE_OBSERVED",
+        "NETWORK_CONNECT",
+        "TRANSFER_FILE",
+    }
+)
+_FLOW_SIBLING_ATTACH_RELS = frozenset(
+    {
+        "NETWORK_CONNECT",
+        "TLS_HANDSHAKE",
+        "CERT_OBSERVED",
+        "TRANSFER_FILE",
+        "HTTP_REQUEST",
+        "SMTP_MESSAGE",
+        "PE_OBSERVED",
     }
 )
 
@@ -432,8 +501,12 @@ class VerifyingAuditor:
             evidence_per_edge=8,
         )
         valid_confirmed = [e for e in cand_eids if e in existing_map]
-        # 通用确定性生命周期补全：为每个已确认攻击 SPAWN 派生出的非共享系统宿主子进程，自动附带其精确同实例 TERMINATE 边
-        # （仅补入 confirmed_attack_edge_ids，不污染 TA Top-3 evidence_ids）。
+        # 通用确定性图闭合（仅补入 confirmed_attack_edge_ids，不污染 TA Top-3 evidence_ids）：
+        # 1) 同 flow_id 多协议 Zeek 记录闭合（如已确认 TLS_HANDSHAKE/CERT/HTTP，则补齐同一 5 元组流的 conn/files/x509）
+        # 2) 已确认失陷交互式 Shell（单一 Shell 实例直接派生 >= 2 条已确认攻击命令）的上行登录创建链闭合
+        # 3) 已确认攻击 SPAWN 派生出的非共享宿主子进程的精确同实体 TERMINATE 生命周期闭合
+        valid_confirmed = self._attach_confirmed_flow_siblings(valid_confirmed, existing_map)
+        valid_confirmed = self._attach_confirmed_interactive_shell_ancestors(valid_confirmed, existing_map)
         valid_confirmed = self._attach_confirmed_process_terminates(valid_confirmed, existing_map)
         valid_set = set(valid_confirmed)
 
@@ -500,16 +573,198 @@ class VerifyingAuditor:
                 if st.confidence == "HIGH":
                     cur["confidence"] = "HIGH"
 
-        cleaned_steps = [
-            {**merged_by_tactic[tk], "step_id": f"S{i}"}
-            for i, tk in enumerate(tactic_order, start=1)
-        ]
+        cleaned_steps: list[dict[str, Any]] = []
+        step_seq = 1
+        for tk in tactic_order:
+            st_obj = merged_by_tactic[tk]
+            # 通用确定性防幻觉护栏：TA0011 (C2) 与 TA0010 (Exfiltration) 必须至少有 1 条网络层边或明确网络命令支撑，
+            # 防止模型在无任何网络证据（仅本机 SPAWN/READ_FILE/LOAD_MODULE）时自相矛盾地臆造 C2/外传战术标签。
+            if tk in ("TA0011", "TA0010") and not self._step_has_network_evidence(st_obj["edge_ids"], existing_map):
+                res.warnings.append(f"dropped ungrounded {tk} step (no network edge or network command)")
+                continue
+            cleaned_steps.append({**st_obj, "step_id": f"S{step_seq}"})
+            step_seq += 1
 
         res.verdict = "ATTACK_FOUND" if valid_confirmed else "BENIGN_NO_ATTACK"
         res.summary = parsed.summary or parsed.thought
         res.confirmed_attack_edge_ids = valid_confirmed
         res.attack_steps = cleaned_steps
         res.removed_reasons = parsed.removed_reasons[:12]
+
+    @staticmethod
+    def _step_has_network_evidence(
+        edge_ids: list[int],
+        existing_map: dict[int, dict[str, Any]],
+    ) -> bool:
+        """检查步骤是否包含至少 1 条网络层边或明确网络传输/C2 命令行证据。"""
+        for eid in edge_ids:
+            ed = existing_map.get(eid)
+            if not ed:
+                continue
+            rel = str(ed.get("relation") or "")
+            if rel in _NETWORK_EVIDENCE_RELATIONS:
+                return True
+            if ed.get("flow_id") is not None:
+                return True
+            attrs = ed.get("attrs") or {}
+            cmd_raw = str(attrs.get("command_line") or attrs.get("command") or "")
+            if cmd_raw:
+                low = cmd_raw.lower()
+                if any(m in low for m in _NETWORK_CMD_MARKERS):
+                    return True
+                dec = decode_command_line(cmd_raw)
+                if dec and dec.decoded_text:
+                    dlow = dec.decoded_text.lower()
+                    if any(m in dlow for m in _NETWORK_CMD_MARKERS):
+                        return True
+        return False
+
+    def _attach_confirmed_flow_siblings(
+        self,
+        confirmed_eids: list[int],
+        existing_map: dict[int, dict[str, Any]],
+    ) -> list[int]:
+        """为已确认恶意网络流补全同一 flow_id 下的其余 Zeek 多协议记录（如 conn/ssl/x509/files/http）。"""
+        if not confirmed_eids:
+            return confirmed_eids
+        out = list(confirmed_eids)
+        out_set = set(out)
+        flow_ids: set[int] = set()
+        for eid in confirmed_eids:
+            ed = existing_map.get(eid)
+            if ed and ed.get("flow_id") is not None and str(ed.get("relation") or "") in _FLOW_SIBLING_TRIGGER_RELS:
+                flow_ids.add(int(ed["flow_id"]))
+        if not flow_ids:
+            return out
+
+        added_eids: list[int] = []
+        rel_ph = ",".join("?" for _ in _FLOW_SIBLING_ATTACH_RELS)
+        rel_list = sorted(_FLOW_SIBLING_ATTACH_RELS)
+        for fid in sorted(flow_ids):
+            rows = self._repo._conn.execute(
+                f"SELECT edge_id FROM edges WHERE flow_id = ? AND relation IN ({rel_ph}) ORDER BY start_us LIMIT 6;",
+                [fid, *rel_list],
+            ).fetchall()
+            for r in rows:
+                seid = int(r["edge_id"])
+                if seid not in out_set:
+                    out_set.add(seid)
+                    out.append(seid)
+                    added_eids.append(seid)
+        if added_eids:
+            existing_map.update(self._repo.get_edges_batch(added_eids, include_evidence=True, evidence_per_edge=6))
+        return out
+
+    def _attach_confirmed_interactive_shell_ancestors(
+        self,
+        confirmed_eids: list[int],
+        existing_map: dict[int, dict[str, Any]],
+    ) -> list[int]:
+        """当单一交互式 Shell 实例（bash/sh/cmd/powershell）直接派生 >=2 条已确认攻击命令时，补全该 Shell 的创建链与 LOGIN 会话边。"""
+        if not confirmed_eids:
+            return confirmed_eids
+        out = list(confirmed_eids)
+        out_set = set(out)
+
+        parent_spawn_counts: dict[int, int] = {}
+        for eid in confirmed_eids:
+            ed = existing_map.get(eid)
+            if ed and str(ed.get("relation") or "") == "SPAWN":
+                pid = int(ed["subject_id"])
+                parent_spawn_counts[pid] = parent_spawn_counts.get(pid, 0) + 1
+
+        cand_shells = [pid for pid, cnt in parent_spawn_counts.items() if cnt >= 2]
+        if not cand_shells:
+            return out
+
+        ent_map = self._repo.get_entities_batch(cand_shells)
+        added_eids: list[int] = []
+        for shell_pid in cand_shells:
+            ent = ent_map.get(shell_pid)
+            if not ent or ent.get("type") != "PROCESS":
+                continue
+            base = str(ent.get("display_name") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if base not in _INTERACTIVE_SHELL_BASENAMES:
+                continue
+
+            # 向上追溯最多 3 跳 SPAWN 创建链（如 bash <- login <- systemd --user），到达系统根守护进程即止
+            cur_pid = shell_pid
+            chain_host_id: int | None = None
+            chain_ts_list: list[int] = []
+            chain_sess_ids: set[int] = set()
+            chain_user_hints: set[str] = set()
+            for _hop in range(3):
+                sp_row = self._repo._conn.execute(
+                    "SELECT edge_id, subject_id, host_id, start_us, session_id, attrs_json "
+                    "FROM edges WHERE relation = 'SPAWN' AND object_id = ? LIMIT 1;",
+                    (cur_pid,),
+                ).fetchone()
+                if sp_row is None:
+                    break
+                seid = int(sp_row["edge_id"])
+                if seid not in out_set:
+                    out_set.add(seid)
+                    out.append(seid)
+                    added_eids.append(seid)
+                if sp_row["host_id"] is not None:
+                    chain_host_id = int(sp_row["host_id"])
+                if sp_row["start_us"] is not None:
+                    chain_ts_list.append(int(sp_row["start_us"]))
+                if sp_row["session_id"] is not None:
+                    chain_sess_ids.add(int(sp_row["session_id"]))
+                try:
+                    sattrs = json.loads(sp_row["attrs_json"]) if sp_row["attrs_json"] else {}
+                except Exception:
+                    sattrs = {}
+                cmd_s = str(sattrs.get("command_line") or "")
+                if "login -- " in cmd_s:
+                    u = cmd_s.split("login -- ", 1)[1].strip().split()[0]
+                    if u:
+                        chain_user_hints.add(u.lower())
+                parent_pid = int(sp_row["subject_id"])
+                parent_ent = self._repo.get_entity(parent_pid)
+                pbase = str((parent_ent or {}).get("display_name") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+                # 检查父进程本身是否为长期根系统宿主（若其自身并无父 SPAWN 或属于根系统守护进程则停止继续向上）
+                if pbase in ("init", "svchost.exe", "services.exe", "explorer.exe", "winlogon.exe", "crond", "cron", "sshd"):
+                    break
+                cur_pid = parent_pid
+
+            # 关联该交互式会话的精确 LOGIN 边（先按 session_id，再按同主机同用户紧邻 [-8s, +2s] 窗口最多 2 条）
+            for sid in sorted(chain_sess_ids):
+                for lr in self._repo._conn.execute(
+                    "SELECT edge_id FROM edges WHERE relation = 'LOGIN' AND session_id = ? ORDER BY start_us LIMIT 2;",
+                    (sid,),
+                ):
+                    leid = int(lr["edge_id"])
+                    if leid not in out_set:
+                        out_set.add(leid)
+                        out.append(leid)
+                        added_eids.append(leid)
+
+            if chain_host_id is not None and chain_ts_list and chain_user_hints:
+                t_ref = min(chain_ts_list)
+                for lr in self._repo._conn.execute(
+                    "SELECT e.edge_id, e.attrs_json, s.display_name AS sname "
+                    "FROM edges e JOIN entities s ON s.entity_id = e.subject_id "
+                    "WHERE e.host_id = ? AND e.relation = 'LOGIN' "
+                    "  AND e.start_us >= ? AND e.start_us <= ? "
+                    "ORDER BY e.start_us LIMIT 6;",
+                    (chain_host_id, t_ref - 8_000_000, t_ref + 2_000_000),
+                ):
+                    sname = str(lr["sname"] or "").lower()
+                    aj = str(lr["attrs_json"] or "").lower()
+                    if any(u in sname or u in aj for u in chain_user_hints):
+                        leid = int(lr["edge_id"])
+                        if leid not in out_set:
+                            out_set.add(leid)
+                            out.append(leid)
+                            added_eids.append(leid)
+                            if len(added_eids) >= 12:
+                                break
+
+        if added_eids:
+            existing_map.update(self._repo.get_edges_batch(added_eids, include_evidence=True, evidence_per_edge=6))
+        return out
 
     def _attach_confirmed_process_terminates(
         self,
@@ -561,6 +816,8 @@ class VerifyingAuditor:
             return
         existing_map = self._repo.get_edges_batch(cand, include_evidence=True, evidence_per_edge=6)
         valid_eids = [e for e in cand if e in existing_map]
+        valid_eids = self._attach_confirmed_flow_siblings(valid_eids, existing_map)
+        valid_eids = self._attach_confirmed_interactive_shell_ancestors(valid_eids, existing_map)
         valid_eids = self._attach_confirmed_process_terminates(valid_eids, existing_map)
         res.verdict = "ATTACK_FOUND" if valid_eids else "BENIGN_NO_ATTACK"
         res.summary = f"[audit fallback] {dossier.summary}"
