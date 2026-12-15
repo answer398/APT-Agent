@@ -24,6 +24,8 @@ data/train/
 .DS_Store
 .vscode/
 .idea/
+.archify/
+career-artifacts/
 
 # Docker exports
 *.tar
